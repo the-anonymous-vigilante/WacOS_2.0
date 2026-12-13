@@ -2123,8 +2123,11 @@ pub fn activate(a: &mut App) {
             return;
         }
         if !a.wins.iter().any(|w_| !w_.minimized) {
-            shell::restaurar(a.wins[0].hwnd);
-            force_foreground(a.wins[0].hwnd);
+            let h = a.wins[0].hwnd;
+            if !genio::restore_auto(h) {
+                shell::restaurar(h);
+                force_foreground(h);
+            }
             return;
         }
         for w_ in a.wins.iter().rev().filter(|w_| !w_.minimized) {
@@ -2157,6 +2160,10 @@ pub fn hide(a: &mut App) {
                 s().oculta_genio = z;
             }
             z = GetWindow(z, GW_HWNDNEXT).unwrap_or_default();
+        }
+        if !s().oculta_genio.0.is_null() {
+            let mut r = RECT::default();
+            crate::genio::on_min_rect(s().oculta_genio, &mut r);
         }
         for h in &hs {
             let _ = ShowWindowAsync(*h, SW_MINIMIZE);
