@@ -2,7 +2,7 @@
 //! no visual do Spotlight, com imagens; não na Ilha; o Raycast faz isso"). Com `historico_copiar=1` o Shell guarda os
 //! textos e as imagens copiados (até 100) e o Win+V abre um painel de vidro como o do Spotlight: busca no alto, a lista à
 //! esquerda e a prévia à direita (como o Raycast). Enter cola no app que estava na frente, Ctrl+Enter só copia, Del
-//! apaga. Desligado (padrão), nada é guardado e o Win+V continua sendo o do Windows.
+//! apaga. Ligado por padrão (18/12/2026); desligado, nada é guardado e o Win+V continua sendo o do Windows.
 //! Privacidade: o que os gerenciadores de senha marcam como fora do histórico (ExcludeClipboardContentFromMonitorProcessing,
 //! CanIncludeInClipboardHistory=0) não entra; o índice (com os textos) fica cifrado pelo DPAPI da conta, como as cópias
 //! da Ilha; desligar o ajuste apaga o histórico, como o do Windows.
@@ -191,16 +191,23 @@ fn le_indice(t: &str) -> Vec<Item> {
     v.truncate(MAX_ITENS);
     v
 }
+// escrita volátil: o compilador não pode descartar a limpeza antes de liberar o buffer
+unsafe fn limpar_temporario(p: *mut u8, n: usize) {
+    for i in 0..n {
+        std::ptr::write_volatile(p.add(i), 0);
+    }
+}
 /// grava numa thread; várias mudanças seguidas viram uma gravação só (a mais nova)
 fn salva() {
     if shell::foto() {
         return;
     }
-    let texto = serializa(&ITENS.lock().unwrap());
+    let mut texto = serializa(&ITENS.lock().unwrap());
     let minha = GRAVACAO.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || unsafe {
         let _g = GRAVANDO.lock().unwrap();
         if minha != GRAVACAO.load(Ordering::Relaxed) {
+            limpar_temporario(texto.as_mut_ptr(), texto.len());
             return;
         }
         let path = pasta().join("indice.bin");
@@ -209,12 +216,16 @@ fn salva() {
             return;
         }
         let mut all: Vec<u16> = texto.encode_utf16().collect();
+        limpar_temporario(texto.as_mut_ptr(), texto.len());
         let inb = CRYPT_INTEGER_BLOB { cbData: (all.len() * 2) as u32, pbData: all.as_mut_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
-        if CryptProtectData(&inb, w!("WacOS"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_err() {
+        let protegeu = CryptProtectData(&inb, w!("WacOS"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_ok();
+        limpar_temporario(inb.pbData, inb.cbData as usize);
+        if !protegeu {
             return;
         }
         let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        limpar_temporario(out.pbData, out.cbData as usize);
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
@@ -240,9 +251,11 @@ fn carrega() {
             return;
         }
         let w_ = std::slice::from_raw_parts(out.pbData as *const u16, out.cbData as usize / 2);
-        let t = String::from_utf16_lossy(w_);
+        let mut t = String::from_utf16_lossy(w_);
+        limpar_temporario(out.pbData, out.cbData as usize);
         let _ = LocalFree(HLOCAL(out.pbData as *mut _));
         let lidos = le_indice(&t);
+        limpar_temporario(t.as_mut_ptr(), t.len());
         let imgs: Vec<u64> = lidos.iter().filter(|i| matches!(i.tipo, Tipo::Imagem { .. })).map(|i| i.id).collect();
         {
             // o que já foi copiado desde que ligou fica na frente
@@ -525,33 +538,61 @@ unsafe fn global_com(bytes: &[u8]) -> Option<HGLOBAL> {
     let _ = GlobalUnlock(g);
     Some(g)
 }
-/// PBGRA de cima para baixo → CF_DIB de 32 bits (de baixo para cima, sem alfa pré-multiplicado)
-fn dib_de(w_: u32, h_: u32, px: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(40 + px.len());
-    let le32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
-    le32(&mut b, 40);
-    le32(&mut b, w_);
-    le32(&mut b, h_); // positivo: de baixo para cima, o que todo app entende
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&32u16.to_le_bytes());
-    le32(&mut b, 0);
-    le32(&mut b, (w_ * h_ * 4) as u32);
-    le32(&mut b, 2835);
-    le32(&mut b, 2835);
-    le32(&mut b, 0);
-    le32(&mut b, 0);
-    for y in (0..h_ as usize).rev() {
-        let linha = &px[y * w_ as usize * 4..(y + 1) * w_ as usize * 4];
-        for p in linha.chunks_exact(4) {
+/// Bytes of a 32-bit CF_DIB for `w_` x `h_` PBGRA pixels, or None when the
+/// pixels do not match the size.
+fn dib_len(w_: u32, h_: u32, px: &[u8]) -> Option<usize> {
+    if (w_ as usize).checked_mul(h_ as usize)?.checked_mul(4)? != px.len() {
+        return None;
+    }
+    40usize.checked_add(px.len())
+}
+/// PBGRA top-down to a 32-bit bottom-up CF_DIB without premultiplied alpha,
+/// written in place so a restore builds the image once.
+fn write_dib(w_: u32, h_: u32, px: &[u8], out: &mut [u8]) {
+    let le32 = |o: &mut [u8], at: usize, v: u32| o[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    le32(out, 0, 40);
+    le32(out, 4, w_);
+    le32(out, 8, h_); // positive: bottom-up, which every app understands
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&32u16.to_le_bytes());
+    le32(out, 16, 0);
+    le32(out, 20, px.len() as u32);
+    le32(out, 24, 2835);
+    le32(out, 28, 2835);
+    le32(out, 32, 0);
+    le32(out, 36, 0);
+    let row = w_ as usize * 4;
+    for (dst, y) in out[40..].chunks_exact_mut(row.max(1)).zip((0..h_ as usize).rev()) {
+        for (d, p) in dst.chunks_exact_mut(4).zip(px[y * row..(y + 1) * row].chunks_exact(4)) {
             let a = p[3] as u32;
             if a > 0 && a < 255 {
-                b.extend_from_slice(&[(p[0] as u32 * 255 / a).min(255) as u8, (p[1] as u32 * 255 / a).min(255) as u8, (p[2] as u32 * 255 / a).min(255) as u8, p[3]]);
+                d.copy_from_slice(&[(p[0] as u32 * 255 / a).min(255) as u8, (p[1] as u32 * 255 / a).min(255) as u8, (p[2] as u32 * 255 / a).min(255) as u8, p[3]]);
             } else {
-                b.extend_from_slice(p);
+                d.copy_from_slice(p);
             }
         }
     }
-    b
+}
+#[cfg(test)]
+fn dib_de(w_: u32, h_: u32, px: &[u8]) -> Option<Vec<u8>> {
+    let n = dib_len(w_, h_, px)?;
+    let mut b = Vec::new();
+    b.try_reserve_exact(n).ok()?;
+    b.resize(n, 0);
+    write_dib(w_, h_, px, &mut b);
+    Some(b)
+}
+unsafe fn dib_global(w_: u32, h_: u32, px: &[u8]) -> Option<HGLOBAL> {
+    let n = dib_len(w_, h_, px)?;
+    let g = GlobalAlloc(GMEM_MOVEABLE, n).ok()?;
+    let p = GlobalLock(g) as *mut u8;
+    if p.is_null() {
+        let _ = GlobalFree(g);
+        return None;
+    }
+    write_dib(w_, h_, px, std::slice::from_raw_parts_mut(p, n));
+    let _ = GlobalUnlock(g);
+    Some(g)
 }
 fn poe_na_area(it: &Item) -> bool {
     let st = s();
@@ -583,7 +624,7 @@ fn poe_na_area(it: &Item) -> bool {
             Tipo::Imagem { .. } => {
                 let arq = png_de(it.id);
                 if let Some(img) = ui::load_png(&arq) {
-                    if let Some(g) = global_com(&dib_de(img.w, img.h, &img.px)) {
+                    if let Some(g) = dib_global(img.w, img.h, &img.px) {
                         certo = SetClipboardData(8, HANDLE(g.0)).is_ok();
                         if !certo {
                             let _ = GlobalFree(g);
@@ -704,7 +745,7 @@ struct Pal {
 /// as cores do Spotlight (spotlight.rs, colors/tahoe_tint): o painel parece parte dele
 fn cores() -> Pal {
     if liquid::golden() {
-        return Pal { tinta: col(0.09, 0.07, 0.06, 0.62), texto: col(1.0, 1.0, 1.0, 0.95), texto2: col(1.0, 1.0, 1.0, 0.55), linha: col(1.0, 1.0, 1.0, 0.10), sel: col(0.04, 0.45, 0.96, 1.0) };
+        return Pal { tinta: col(0.09, 0.07, 0.06, 0.62), texto: col(1.0, 1.0, 1.0, 0.95), texto2: col(1.0, 1.0, 1.0, 0.55), linha: col(1.0, 1.0, 1.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.45, 0.96, 1.0)) };
     }
     let dark = ui::dark();
     let tinta = if liquid::on() {
@@ -719,9 +760,9 @@ fn cores() -> Pal {
         col(0.97, 0.97, 0.98, 0.62)
     };
     if dark {
-        Pal { tinta, texto: col(1.0, 1.0, 1.0, 0.92), texto2: col(1.0, 1.0, 1.0, 0.50), linha: col(1.0, 1.0, 1.0, 0.10), sel: col(0.04, 0.40, 0.86, 1.0) }
+        Pal { tinta, texto: col(1.0, 1.0, 1.0, 0.92), texto2: col(1.0, 1.0, 1.0, 0.50), linha: col(1.0, 1.0, 1.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.40, 0.86, 1.0)) }
     } else {
-        Pal { tinta, texto: col(0.0, 0.0, 0.0, 0.86), texto2: col(0.0, 0.0, 0.0, 0.48), linha: col(0.0, 0.0, 0.0, 0.10), sel: col(0.04, 0.45, 0.93, 1.0) }
+        Pal { tinta, texto: col(0.0, 0.0, 0.0, 0.86), texto2: col(0.0, 0.0, 0.0, 0.48), linha: col(0.0, 0.0, 0.0, 0.10), sel: crate::ui::destaque_ou(col(0.04, 0.45, 0.93, 1.0)) }
     }
 }
 fn escuro() -> bool {
@@ -1367,7 +1408,7 @@ pub fn sync() {
     if st.wnd.0.is_null() {
         return;
     }
-    let on = shell::setting("historico_copiar", "0") == "1" && !shell::foto();
+    let on = shell::setting("historico_copiar", "1") == "1" && !shell::foto();
     LIGADO.store(on, Ordering::Relaxed);
     unsafe {
         if on && !st.ouvindo {
@@ -1382,6 +1423,29 @@ pub fn sync() {
             limpa_tudo();
             CARREGADO.store(false, Ordering::Relaxed);
             log!("copiados: desligado; histórico apagado");
+        }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn restore_dib_is_built_bottom_up_and_unpremultiplied_in_place() {
+        assert!(dib_de(2, 1, &[0; 4]).is_none());
+        // Top row half-transparent grey, bottom row opaque red.
+        let px = [64, 64, 64, 128, 0, 0, 255, 255];
+        let dib = dib_de(1, 2, &px).unwrap();
+        assert_eq!(dib.len(), 48);
+        assert_eq!(&dib[40..44], &[0, 0, 255, 255]);
+        assert_eq!(&dib[44..48], &[127, 127, 127, 128]);
+        unsafe {
+            let g = dib_global(1, 2, &px).unwrap();
+            let p = GlobalLock(g) as *const u8;
+            assert_eq!(std::slice::from_raw_parts(p, 48), &dib[..]);
+            let _ = GlobalUnlock(g);
+            let _ = GlobalFree(g);
         }
     }
 }

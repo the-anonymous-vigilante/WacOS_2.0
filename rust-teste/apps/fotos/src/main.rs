@@ -428,6 +428,12 @@ fn sel_path() -> String {
     }
 }
 fn glyph(g: &str, r: RectF, c: Cor) {
+    // o SF Symbol do macOS quando a SF Pro está no PC; senão o glifo da Segoe
+    if let (Some(cp), Ok(b)) = (g.encode_utf16().next(), unsafe { app2d::rt().CreateSolidColorBrush(&c, None) }) {
+        if unsafe { comum::simbolo::segoe(app2d::rt(), cp, ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), tf("icon").GetFontSize(), &b.cast().unwrap()) } {
+            return;
+        }
+    }
     text(g, tf("icon"), r, c);
 }
 
@@ -495,6 +501,15 @@ fn draw_cell(r: RectF, idx: usize, golden: bool, dark: bool, now: u64) -> RectF 
     ir
 }
 
+/// com os botões da janela à direita (semaforos_direita), a faixa da direita da barra unificada fica livre para eles
+fn recuo_dir() -> f32 {
+    if bar() > 0.0 && comum::semaforo::direita() {
+        84.0
+    } else {
+        0.0
+    }
+}
+
 fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     a().gh.clear();
     let text_c = if dark { rgb(245, 245, 247, 1.0) } else { rgb(29, 29, 31, 1.0) };
@@ -504,7 +519,9 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     clear(if dark { rgb(30, 30, 30, 1.0) } else { rgb(255, 255, 255, 1.0) });
     layout();
     let (tb, x0) = (a().tb, a().sb);
-    a().scroll = a().scroll.clamp(0.0, (a().total - (sz.height - tb)).max(0.0));
+    if !comum::liquido::rolando(&a().scroll) {
+        a().scroll = a().scroll.clamp(0.0, (a().total - (sz.height - tb)).max(0.0)); // (a mola com elástico cuida enquanto anda)
+    }
     push_clip(rf(x0, tb, sz.width, sz.height));
     let now = unsafe { GetTickCount64() };
     let mut last_bottom = tb;
@@ -550,14 +567,15 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
     pop_clip();
     fill(rf(x0, 0.0, sz.width, tb), if dark { rgb(30, 30, 30, 1.0) } else { rgb(255, 255, 255, 1.0) }, 0.0);
     fill(rf(x0, tb - 0.5, sz.width, tb), sep, 0.0);
-    let tx = x0 + if a().sb_hidden { 140.0 } else { 20.0 };
+    // semaforos_direita=1: sem a faixa dos três botões à esquerda (79 pt), o título sobe para perto da borda
+    let tx = x0 + if a().sb_hidden { comum::semaforo::faixa_esq() + 61.0 } else { 20.0 };
     text(&tr(NAMES[a().view as usize]), tf("titleg"), rf(tx, 10.0, tx + 300.0, 29.0), text_c);
     if let (Some(&f), Some(&l)) = (a().shown.first(), a().shown.last()) {
         let (t0, t1) = (a().all[f].time.min(a().all[l].time), a().all[f].time.max(a().all[l].time));
         let fmt = |t: u64| idioma::date(&st_local(t), idioma::D_SHORT);
         text(&format!("{} – {}", fmt(t0), fmt(t1)), tf("small"), rf(tx, 27.0, tx + 320.0, 42.0), gray);
     }
-    let r_ = std::cell::Cell::new(sz.width - 8.0);
+    let r_ = std::cell::Cell::new(sz.width - 8.0 - recuo_dir());
     let cy = 26.0;
     let group = |w_: f32| {
         let r = rf(r_.get() - w_, cy - 18.0, r_.get(), cy + 18.0);
@@ -606,7 +624,7 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
         for i in 0..3 {
             let c = rf(x, r.top, x + ws[i], r.bottom);
             if i as i32 == a().show_mode {
-                fill(rf(c.left + 4.0, c.top + 4.0, c.right - 4.0, c.bottom - 4.0), if dark { rgb(255, 255, 255, 0.14) } else { rgb(0, 0, 0, 0.08) }, 14.0);
+                comum::kit::destaque_animado(0xF070, rf(c.left + 4.0, c.top + 4.0, c.right - 4.0, c.bottom - 4.0), if dark { rgb(255, 255, 255, 0.14) } else { rgb(0, 0, 0, 0.08) }, 14.0);
             }
             text(&tr(seg[i]), tf("seg"), c, text_c);
             a().gh.push((10, i as i32, c));
@@ -647,9 +665,10 @@ fn paint_golden(sz: D2D_SIZE_F, dark: bool) {
             a().gh.push((1, v, r));
         }
     } else {
-        let tbtn = rf(90.0, cy - 18.0, 126.0, cy + 18.0);
+        let f = comum::semaforo::faixa_esq();
+        let tbtn = rf(f + 11.0, cy - 18.0, f + 47.0, cy + 18.0);
         glass_button(tbtn, dark, false);
-        icon_sidebar(pt(108.0, cy), text_c);
+        icon_sidebar(pt(f + 29.0, cy), text_c);
         a().gh.push((2, 0, tbtn));
         bar_button(tbtn);
     }
@@ -676,7 +695,9 @@ fn paint() {
     clear(if dark { rgb(30, 30, 30, 1.0) } else { rgb(255, 255, 255, 1.0) });
     layout();
     let (tb, sb) = (a().tb, a().sb);
-    a().scroll = a().scroll.clamp(0.0, (a().total - (sz.height - tb)).max(0.0));
+    if !comum::liquido::rolando(&a().scroll) {
+        a().scroll = a().scroll.clamp(0.0, (a().total - (sz.height - tb)).max(0.0)); // (a mola com elástico cuida enquanto anda)
+    }
     push_clip(rf(sb, tb, sz.width, sz.height));
     let now = unsafe { GetTickCount64() };
     for c in a().cells.clone() {
@@ -1133,7 +1154,10 @@ fn trash() {
     invalidate();
 }
 fn zoom(f: f32) {
-    a().cell = (a().cell * f).clamp(60.0, 420.0);
+    // "Animações líquidas": a grade cresce/encolhe numa mola do rust-glass
+    let novo = (a().cell * f).clamp(60.0, 420.0);
+    let d = novo - a().cell;
+    comum::liquido::rolar_campo(&mut a().cell, d, 420.0, wnd());
     invalidate();
 }
 fn verb(v: &str) {
@@ -1148,14 +1172,8 @@ fn verb(v: &str) {
     }
 }
 fn mostrar_no_finder() {
-    let p = wz(&sel_path());
-    unsafe {
-        let pidl = ILCreateFromPathW(pc(&p));
-        if !pidl.is_null() {
-            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
-            ILFree(Some(pidl));
-        }
-    }
+    // direto no Finder (SHOpenFolderAndSelectItems dependia da thread da mesa do Explorador)
+    comum::mostrar_no_finder(&sel_path());
 }
 fn sidebar_toggle() {
     a().sb_hidden = !a().sb_hidden;
@@ -1273,7 +1291,9 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if loword(w_.0) & 0x0008 != 0 {
                     zoom(if d > 0.0 { 1.12 } else { 1.0 / 1.12 });
                 } else {
-                    a().scroll -= d * 120.0;
+                    // rolagem com mola (Animações líquidas); o limite continua no desenho
+                    let mx = (a().total - (size().height - a().tb)).max(0.0);
+                    comum::liquido::rolar_campo(&mut a().scroll, -d * 120.0, mx, h);
                     invalidate();
                 }
             }

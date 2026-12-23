@@ -15,6 +15,7 @@ use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Globalization::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONULL};
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::SystemInformation::*;
@@ -87,6 +88,27 @@ pub fn log_abrir(caminho: &str) {
         log_grava();
     });
 }
+/// abre um log que vai crescendo entre as execuções (o motor do papel dinâmico abre e fecha muitas vezes); passou de
+/// 1 MB, recomeça
+pub fn log_anexar(caminho: &str) {
+    if std::fs::metadata(caminho).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(caminho);
+    }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(caminho) {
+        *log_().arq.lock().unwrap() = Some(f);
+        LOG_ABERTO.store(true, std::sync::atomic::Ordering::Release);
+    }
+    std::thread::spawn(|| loop {
+        {
+            let l = log_();
+            let mut g = l.fila.lock().unwrap();
+            while g.is_empty() {
+                g = l.cv.wait(g).unwrap();
+            }
+        }
+        log_grava();
+    });
+}
 fn log_grava() {
     let s = std::mem::take(&mut *log_().fila.lock().unwrap());
     if s.is_empty() {
@@ -127,29 +149,122 @@ macro_rules! log {
 static SETTINGS: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 struct Grav {
     mapa: Option<BTreeMap<String, String>>,
-    ocupado: bool,
+    writing: Option<BTreeMap<String, String>>,
 }
-static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, ocupado: false });
+impl Grav {
+    // Merge failed writes behind edits queued during I/O, including same-key edits.
+    fn finish_write(&mut self, succeeded: bool) {
+        if let Some(mut failed) = self.writing.take().filter(|_| !succeeded) {
+            if let Some(newer) = self.mapa.take() {
+                failed.extend(newer);
+            }
+            self.mapa = Some(failed);
+        }
+    }
+
+    fn pending_changes(&self) -> BTreeMap<String, String> {
+        let mut changes = self.writing.clone().unwrap_or_default();
+        if let Some(queued) = &self.mapa {
+            changes.extend(queued.clone());
+        }
+        changes
+    }
+}
+
+#[test]
+fn reload_keeps_newest_local_changes() {
+    let g = Grav {
+        writing: Some(BTreeMap::from([("x".into(), "old".into()), ("y".into(), "keep".into())])),
+        mapa: Some(BTreeMap::from([("x".into(), "latest".into())])),
+    };
+    let pending = g.pending_changes();
+    assert_eq!(pending["x"], "latest");
+    assert_eq!(pending["y"], "keep");
+}
+
+#[test]
+fn failed_write_preserves_unsaved_keys_and_newer_edits() {
+    let mut g = Grav {
+        writing: Some(BTreeMap::from([("x".into(), "old".into()), ("y".into(), "keep".into())])),
+        mapa: Some(BTreeMap::from([("x".into(), "latest".into())])),
+    };
+    g.finish_write(false);
+    assert!(g.writing.is_none());
+    let retry = g.mapa.take().unwrap();
+    assert_eq!(retry["x"], "latest");
+    assert_eq!(retry["y"], "keep");
+    g.writing = Some(retry);
+    g.mapa = Some(BTreeMap::from([("z".into(), "pending".into())]));
+    g.finish_write(true);
+    assert_eq!(g.pending_changes(), BTreeMap::from([("z".into(), "pending".into())]));
+}
+
+static GRAV: Mutex<Grav> = Mutex::new(Grav { mapa: None, writing: None });
 static GRAV_CV: Condvar = Condvar::new();
 /// muda a cada troca de ajuste (set_setting, releitura do arquivo, foto): para memorizar o que deriva dos ajustes
 pub static GERACAO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub fn geracao() -> u64 {
     GERACAO.load(std::sync::atomic::Ordering::Relaxed)
 }
+fn display_allowed(omit: &str, name: &str) -> bool {
+    name.is_empty() || !omit.split('|').any(|d| d.eq_ignore_ascii_case(name))
+}
+pub fn mirror_on(mon: HMONITOR, key: &str) -> bool {
+    use comum::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+    let omit = setting(key, "");
+    if omit.is_empty() {
+        return true;
+    }
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(mon, &mut mi.monitorInfo) }.as_bool() {
+        return true;
+    }
+    display_allowed(&omit, String::from_utf16_lossy(&mi.szDevice).trim_end_matches('\0'))
+}
+#[test]
+fn display_filter_matches_only_whole_device_names() {
+    let omit = r"\\.\DISPLAY2|\\.\DISPLAY12";
+    assert!(display_allowed(omit, r"\\.\DISPLAY1"));
+    assert!(!display_allowed(omit, r"\\.\display2"));
+    assert!(display_allowed("", r"\\.\display2"));
+    assert!(display_allowed(omit, ""));
+}
+
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
+fn app_matches(list: &str, path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    !name.is_empty() && list.split('|').any(|item| item == name)
+}
+pub fn native_for(h: HWND, key: &str) -> bool {
+    let list = setting(key, "");
+    !list.is_empty() && app_matches(&list, &crate::apps::exe_of_window(h))
+}
+#[test]
+fn compatibility_matches_executable_not_substrings() {
+    let list = "editor.exe|áudio player.exe";
+    assert!(app_matches(list, r"C:\Apps\Editor.EXE"));
+    assert!(app_matches(list, "Áudio Player.exe"));
+    assert!(!app_matches(list, "myeditor.exe"));
+    assert!(!app_matches(list, r"C:\editor.exe\helper.exe"));
+    assert!(!app_matches("", ""));
+}
+
 fn settings_path() -> std::path::PathBuf {
     data_path("ajustes.txt")
 }
 /// espera a gravação na fila (até 3 s)
 pub fn espera_ajustes() {
     let g = GRAV.lock().unwrap();
-    let _ = GRAV_CV.wait_timeout_while(g, std::time::Duration::from_secs(3), |g| g.mapa.is_some() || g.ocupado);
+    GRAV_CV.notify_all(); // interrupt retry backoff before a flush
+    let _ = GRAV_CV.wait_timeout_while(g, std::time::Duration::from_secs(3), |g| g.mapa.is_some() || g.writing.is_some());
 }
 /// o valor vale na hora; o arquivo segue logo depois, numa thread (várias mudanças seguidas viram uma gravação só)
 pub fn set_setting(key: &str, value: &str) {
-    SETTINGS.write().unwrap().insert(key.to_string(), value.to_string());
+    let mut settings = SETTINGS.write().unwrap();
+    settings.insert(key.to_string(), value.to_string());
     GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if foto() {
         return; // a foto nunca grava o ajustes.txt da pessoa
@@ -158,34 +273,70 @@ pub fn set_setting(key: &str, value: &str) {
     // inteiro da memória apagava as linhas postas no arquivo depois de o Shell ler (à mão, por outro app ou por uma
     // versão mais nova) e as que só a outra edição conhece
     GRAV.lock().unwrap().mapa.get_or_insert_with(BTreeMap::new).insert(key.to_string(), value.to_string());
+    drop(settings);
     static UMA_VEZ: std::sync::Once = std::sync::Once::new();
     UMA_VEZ.call_once(|| {
-        std::thread::spawn(|| loop {
-            let m = {
+        std::thread::spawn(|| {
+            let mut delay_ms = 250;
+            loop {
+                let m = {
+                    let mut g = GRAV.lock().unwrap();
+                    while g.mapa.is_none() {
+                        g = GRAV_CV.wait(g).unwrap();
+                    }
+                    let pending = g.mapa.take().unwrap();
+                    g.writing = Some(pending.clone());
+                    pending
+                };
+                let result = ajustes::atualizar(&settings_path(), |all| all.extend(m));
                 let mut g = GRAV.lock().unwrap();
-                while g.mapa.is_none() {
-                    g = GRAV_CV.wait(g).unwrap();
+                g.finish_write(result.is_ok());
+                if let Err(e) = result {
+                    if delay_ms == 250 {
+                        log!("ajustes: falha ao gravar ajustes.txt ({e}), tentando novamente");
+                    }
+                    // New edits and explicit flushes can wake the worker sooner.
+                    let _wait = GRAV_CV.wait_timeout(g, std::time::Duration::from_millis(delay_ms)).unwrap();
+                    delay_ms = (delay_ms * 2).min(30_000);
+                } else {
+                    delay_ms = 250;
+                    GRAV_CV.notify_all();
                 }
-                g.ocupado = true;
-                g.mapa.take().unwrap()
-            };
-            if let Err(e) = ajustes::atualizar_ou(&settings_path(), || SETTINGS.read().unwrap().clone(), |tudo| tudo.extend(m)) {
-                log!("ajustes: não foi possível gravar ajustes.txt ({e})");
             }
-            GRAV.lock().unwrap().ocupado = false;
-            GRAV_CV.notify_all();
         });
     });
     GRAV_CV.notify_all();
 }
-/// relê o ajustes.txt do zero (uma linha tirada do arquivo volta ao padrão)
+pub(crate) struct SettingsRead {
+    generation: u64,
+    values: BTreeMap<String, String>,
+}
+
+pub(crate) fn read_settings() -> Option<SettingsRead> {
+    // Snapshot local edits before reading. A pending write may finish while
+    // reading the old file, and the latest queued value must win either way.
+    let generation = geracao();
+    let pending = {
+        let g = GRAV.lock().unwrap();
+        g.pending_changes()
+    };
+    let mut values = ajustes::ler(&settings_path()).ok()?;
+    values.extend(pending);
+    Some(SettingsRead { generation, values })
+}
+
+pub(crate) fn apply_settings(read: SettingsRead) -> bool {
+    let mut settings = SETTINGS.write().unwrap();
+    if geracao() != read.generation { return false; }
+    *settings = read.values;
+    GERACAO.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 pub fn load_settings() {
-    espera_ajustes();
-    let Ok(novo) = ajustes::ler(&settings_path()) else { return };
-    *SETTINGS.write().unwrap() = novo;
-    GERACAO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !read_settings().is_some_and(apply_settings) { return; }
     crate::backdrop::reload();
-    crate::anim::REDUCE_MOTION.store(setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
+    crate::anim::REDUCE_MOTION.store(setting("reduzir_movimento", "0") == "1" || crate::liquid::system1_ajuste(), Ordering::Relaxed); // System 1: sem animação
 }
 /// modo foto: os ajustes da pessoa lidos uma vez, com trocas só na memória
 pub fn settings_foto(trocas: &[(&str, &str)]) {
@@ -307,13 +458,44 @@ pub fn alheias_no_topo() -> Vec<HWND> {
     }
     v
 }
-/// devolve as alheias por cima, na mesma ordem
+/// põe as janelas do Shell abaixo das alheias sem mudar as janelas dos outros
 pub fn devolve_alheias(v: &[HWND]) {
+    if v.is_empty() {
+        return;
+    }
     unsafe {
-        for w in v.iter().rev() {
-            if IsWindow(*w).as_bool() && IsWindowVisible(*w).as_bool() {
-                let _ = SetWindowPos(*w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        // Raising an always-on-top window on the game's monitor can interrupt exclusive fullscreen.
+        let exclusive_monitor = if SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN) {
+            MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL)
+        } else {
+            HMONITOR::default()
+        };
+        let no_topo = |w| IsWindowVisible(w).as_bool() && GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        let Some(&ancora) = v.iter().rev().find(|&&w| no_topo(w) && !nossa(w)
+            && (exclusive_monitor.is_invalid() || MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != exclusive_monitor)) else { return };
+        // Reposiciona apenas as camadas do Shell. Uma janela que deixou de ser
+        // topmost entre a leitura e a atualização nunca deve ser fixada de novo.
+        let mut nossas = Vec::new();
+        let mut w = GetTopWindow(None).unwrap_or_default();
+        // A ordem pode mudar durante a enumeração. Não siga um ciclo de janelas.
+        let mut visitadas = std::collections::HashSet::new();
+        while w != ancora {
+            if w.0.is_null() || !visitadas.insert(w.0) || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                return;
             }
+            if nossa(w) && IsWindowVisible(w).as_bool() {
+                nossas.push(w);
+            }
+            w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
+        }
+        for w in nossas.into_iter().rev() {
+            if !no_topo(ancora) {
+                break;
+            }
+            if !no_topo(w) || !nossa(w) {
+                continue;
+            }
+            let _ = SetWindowPos(w, ancora, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
     }
 }
@@ -358,11 +540,16 @@ pub fn hora(st: &SYSTEMTIME, segundos: bool, ampm: bool) -> String {
     let mut suf = [0u16; 16];
     let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), if st.wHour < 12 { LOCALE_S1159 } else { LOCALE_S2359 }, Some(&mut suf)) };
     let sufixo = if n > 1 { from_w(&suf) } else if st.wHour < 12 { "AM".into() } else { "PM".into() };
-    let mut r = if segundos { format!("{h}:{:02}:{:02}", st.wMinute, st.wSecond) } else { format!("{h}:{:02}", st.wMinute) };
-    if ampm {
-        r += &format!(" {sufixo}");
+    let r = if segundos { format!("{h}:{:02}:{:02}", st.wMinute, st.wSecond) } else { format!("{h}:{:02}", st.wMinute) };
+    if !ampm {
+        return r;
     }
-    r
+    // em chinês o AM/PM vem antes da hora (下午 12:39, como no macOS de Taiwan)
+    if matches!(comum::idioma::current(), comum::idioma::ZH | comum::idioma::ZHTW) {
+        format!("{sufixo} {r}")
+    } else {
+        format!("{r} {sufixo}")
+    }
 }
 /// a pasta do programa por trás de um item da pasta Aplicativos, de um atalho ou de um .exe (issue #38: DELTARUNE)
 pub fn pasta_do_app(alvo: &str) -> String {
@@ -526,6 +713,28 @@ pub fn sound(name: &str) {
     unsafe {
         let _ = PlaySoundW(pc(&pw), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
     }
+}
+/// toca sons\siri\<name>.wav (ou sons\mac\<fallback>.wav) numa thread se siri_sons=1
+pub fn siri_sound(name: &str, fallback: Option<&str>) {
+    if foto() || setting("siri_sons", "0") != "1" {
+        return;
+    }
+    let root = install_dir();
+    let p = root.join("sons").join("siri").join(format!("{name}.wav"));
+    let fb = fallback.map(|f| root.join("sons").join("mac").join(format!("{f}.wav")));
+    std::thread::spawn(move || {
+        let alvo = if p.is_file() {
+            Some(p)
+        } else {
+            fb.filter(|f| f.is_file())
+        };
+        if let Some(a) = alvo {
+            let pw = wz(&a.to_string_lossy());
+            unsafe {
+                let _ = PlaySoundW(pc(&pw), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
+    });
 }
 /// abre o Ajustes do Sistema na página
 pub fn open_settings(page: &str) {

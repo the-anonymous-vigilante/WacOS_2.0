@@ -1,16 +1,16 @@
 {
-  "tag_name": "build-69",
-  "name": "build-69",
-  "published_at": "2026-12-10T22:00:46Z",
+  "tag_name": "build-72",
+  "name": "build-72",
+  "published_at": "2026-12-20T05:23:49Z",
   "html_url": "https://gitlab.com/renzyx/WacOS/-/tree/downloads",
-  "commit": "8accc5424577446d66ff823457fa9ede1964c09e",
-  "body": "- Restart WacOS from the Apple menu, without restarting the PC.\n- New apps: Maps, App Store and Archive Utility (optional).\n- GPU glass (optional): Liquid Glass drawn with a Direct3D shader, with real glass Dock icons.\n- Alt+Tab over games opens the WacOS switcher; less stutter on 8 GB graphics cards.\n- Menu bar: Wi-Fi panel, network speed, battery styles, scroll on the sound icon for volume.\n- Shortcuts no longer fall through to Windows on the desktop, Spotlight or Control Center.\n- Genie keeps rounded corners; Trash and Spaces no longer freeze WacOS.\n- 80+ bug fixes and a big batch of community pull requests. Thanks to all the contributors!",
+  "commit": "9bdcd1705b52df9088c9f08cc88317fa5211be2c",
+  "body": "- 114 community pull requests from 16 contributors, more than 70 bug fixes.\n- Liquid spring animations, with speed and scope options.\n- New System 1 theme, dynamic wallpapers and Photo Booth.\n- Mac alerts for every Windows box; Screen Mirroring; SF Symbols in every app.\n- Animations follow your screen's refresh rate; Dock flicker fixed.\n- Alt+Tab opens instantly; no freezes when the disk is busy.\n- Maximized windows fill the screen again; maximize animated in every app.\n- Safari comes in a later build.",
   "assets": [
     {
-      "name": "WacOS-build-69.zip",
-      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-69.zip",
-      "digest": "sha256:48bdadbdc24d1bf25799654bcfaf3e4006227f208fcc23f8fd711179460200a5",
-      "size": 209836493
+      "name": "WacOS-build-72.zip",
+      "browser_download_url": "https://gitlab.com/renzyx/WacOS/-/raw/downloads/WacOS-build-72.zip",
+      "digest": "sha256:3fef4d5538a50e6f7b7d46170506a14821a928cece3e89d47a845ae6d423cafb",
+      "size": 224795205
     }
   ]
 }

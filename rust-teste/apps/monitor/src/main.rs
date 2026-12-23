@@ -8,6 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
 
 use comum::app2d::{self, d2d, dw, salvar_png, screen_to_client, wheel_delta};
 use comum::pressao::{self, PressaoMemoria};
@@ -96,7 +99,7 @@ struct Coluna {
 const fn c(key: K, title: &'static str, w: f32) -> Coluna {
     Coluna { key, title, w }
 }
-const TAB_NAMES: [&str; N_TABS] = ["CPU", "Memória", "Energia", "Disco", "Rede", "GPU"];
+const TAB_NAMES: [&str; N_TABS] = ["CPU", "Memória", "Energia (Monitor)", "Disco", "Rede", "GPU"];
 static COLS: [&[Coluna]; N_TABS] = [
     &[c(K::Name, "Nome do Processo", 0.0), c(K::Cpu, "% CPU", 80.0), c(K::CpuTime, "Tempo de CPU", 114.0), c(K::Threads, "Threads", 76.0), c(K::Ctx, "Trocas de Contexto", 146.0), c(K::Kind, "Tipo", 70.0), c(K::Gpu, "% GPU", 66.0), c(K::GpuTime, "Tempo de GPU", 114.0), c(K::Pid, "PID", 66.0), c(K::User, "Usuário", 90.0)],
     &[c(K::Name, "Nome do Processo", 0.0), c(K::Mem, "Memória", 100.0), c(K::Commit, "Mem. Comprometida", 162.0), c(K::GpuMem, "Memória da GPU", 142.0), c(K::Threads, "Threads", 77.0), c(K::Handles, "Identificadores", 128.0), c(K::Pid, "PID", 70.0), c(K::User, "Usuário", 110.0)],
@@ -211,7 +214,7 @@ enum Sheet {
     Info,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Coleta {
     procs: HashMap<u32, Proc>,
     buf: Vec<u8>,
@@ -360,8 +363,7 @@ fn napped(pid: u32) -> bool {
         r
     }
 }
-fn identify(p: &mut Proc) {
-    let co = co();
+fn identify(co: &Coleta, p: &mut Proc) {
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid) {
             let mut buf = [0u16; 520];
@@ -444,8 +446,8 @@ fn identify(p: &mut Proc) {
         p.name = format!("{}{})", tr("(pid "), p.pid);
     }
 }
-fn count_connections() {
-    let procs = &mut co().procs;
+fn count_connections(co: &mut Coleta) {
+    let procs = &mut co.procs;
     for p in procs.values_mut() {
         p.conns = 0;
     }
@@ -505,8 +507,7 @@ fn pid_of(inst: &str) -> u32 {
 fn engtype_of(inst: &str) -> String {
     inst.find("engtype_").map(|i| inst[i + 8..].to_string()).unwrap_or_default()
 }
-fn gpu_init() {
-    let co = co();
+fn gpu_init(co: &mut Coleta) {
     unsafe {
         let mut q = 0isize;
         if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != 0 {
@@ -559,8 +560,7 @@ fn pdh_array(c: isize, raw: bool) -> Vec<(String, f64, bool)> {
             .collect()
     }
 }
-fn gpu_sample() {
-    let co = co();
+fn gpu_sample(co: &mut Coleta) {
     for p in co.procs.values_mut() {
         p.gpu_pct = 0.0;
         p.gpu_time = 0;
@@ -610,8 +610,7 @@ fn gpu_sample() {
         co.gpu_used_mem = co.gpu_used_mem.max(v as u64);
     }
 }
-fn sample() {
-    let co = co();
+fn sample(co: &mut Coleta) {
     unsafe {
         let now = ft(&GetSystemTimeAsFileTime());
         let elapsed = if co.last > 0 { (now - co.last) as f64 } else { 0.0 }; // 100 ns
@@ -657,7 +656,7 @@ fn sample() {
                 let novo = !co.procs.contains_key(&pid);
                 if novo {
                     let mut p = Proc { pid, create: s.create as u64, exe: exe.clone(), session: s.session, ppid: s.ppid as u32, fresh: true, ..Default::default() };
-                    identify(&mut p);
+                    identify(co, &mut p);
                     co.procs.insert(pid, p);
                 }
                 let p = co.procs.get_mut(&pid).unwrap();
@@ -706,9 +705,8 @@ fn sample() {
             at += s.next as usize;
         }
         co.procs.retain(|_, p| p.seen);
-        count_connections();
-        gpu_sample();
-        let co = self::co();
+        count_connections(co);
+        gpu_sample(co);
         // CPU do sistema
         let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
         if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
@@ -780,6 +778,50 @@ fn sample() {
         co.first = false;
         co.samples += 1;
     }
+}
+
+// Sampling thread: the process list, version resources, connection tables and GPU counters can take long enough on a
+// busy PC to freeze the window. The thread owns the collector; the window draws from the copy it gets with WM_SAMPLE.
+const WM_SAMPLE: u32 = WM_APP + 1;
+/// How soon to ask again when the previous sample is still running.
+const SAMPLE_RETRY_MS: u32 = 200;
+static SAMPLER: Global<Option<Sender<()>>> = Global::new(None); // UI thread only
+static SAMPLING: AtomicBool = AtomicBool::new(false);
+static SAMPLED: Mutex<Option<Coleta>> = Mutex::new(None);
+
+/// A copy for the window, without the process list buffer (1 MB or more).
+fn snapshot(col: &mut Coleta) -> Coleta {
+    let buf = std::mem::take(&mut col.buf);
+    let copy = col.clone();
+    col.buf = buf;
+    copy
+}
+fn start_sampler(h: HWND, mut col: Coleta) {
+    // tr() fills its tables on first use without a lock: load them before two threads read them
+    let _ = (idioma::map_for(idioma::current()), idioma::map_for(idioma::EN));
+    let (tx, rx) = channel();
+    let wnd = h.0 as isize;
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            sample(&mut col);
+            *SAMPLED.lock().unwrap() = Some(snapshot(&mut col));
+            SAMPLING.store(false, Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(HWND(wnd as *mut c_void), WM_SAMPLE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    *SAMPLER.get() = Some(tx);
+}
+/// Asks for a sample; false if the previous one is still running.
+fn request_sample() -> bool {
+    if SAMPLING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if let Some(tx) = SAMPLER.get() {
+        let _ = tx.send(());
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,8 +1144,20 @@ fn col_spans() -> Vec<(f32, f32)> {
         })
         .collect()
 }
-const PILL_A: RectF = RectF { left: 282.0, top: PILL_TOP, right: 350.0, bottom: PILL_TOP + PILL_H };
-const PILL_B: RectF = RectF { left: 362.0, top: PILL_TOP, right: 406.0, bottom: PILL_TOP + PILL_H };
+/// semaforos_direita=1: com os três botões no canto direito, a faixa deles (79 pt) à esquerda fica livre e o topo
+/// volta para a margem de sempre, sem deixar o espaço aberto. 0 no padrão (botões à esquerda), −79 com o ajuste.
+fn recuo_esq() -> f32 {
+    comum::semaforo::faixa_esq() - 79.0
+}
+/// as pílulas do topo, já com o recuo de semaforos_direita=1
+fn pill_a() -> RectF {
+    let d = recuo_esq();
+    rf(282.0 + d, PILL_TOP, 350.0 + d, PILL_TOP + PILL_H)
+}
+fn pill_b() -> RectF {
+    let d = recuo_esq();
+    rf(362.0 + d, PILL_TOP, 406.0 + d, PILL_TOP + PILL_H)
+}
 fn btn_rect(k: i32) -> RectF {
     if leo() {
         return match k {
@@ -1112,10 +1166,11 @@ fn btn_rect(k: i32) -> RectF {
             _ => rf(88.0, 26.0, 128.0, 48.0),
         };
     }
+    let d = recuo_esq();
     match k {
-        0 => rf(PILL_A.left, PILL_A.top, 317.0, PILL_A.bottom),
-        1 => rf(317.0, PILL_A.top, PILL_A.right, PILL_A.bottom),
-        _ => PILL_B,
+        0 => rf(282.0 + d, PILL_TOP, 317.0 + d, PILL_TOP + PILL_H),
+        1 => rf(317.0 + d, PILL_TOP, 350.0 + d, PILL_TOP + PILL_H),
+        _ => pill_b(),
     }
 }
 fn seg_rect(i: usize) -> RectF {
@@ -1124,21 +1179,30 @@ fn seg_rect(i: usize) -> RectF {
         let x0 = (client().0 / 2.0 - wd * N_TABS as f32 / 2.0).round();
         return rf(x0 + i as f32 * wd, 27.0, x0 + (i + 1) as f32 * wd, 47.0);
     }
-    rf(SEG_X + i as f32 * SEG_W, PILL_TOP, SEG_X + (i + 1) as f32 * SEG_W, PILL_TOP + PILL_H)
+    rf(SEG_X + recuo_esq() + i as f32 * SEG_W, PILL_TOP, SEG_X + recuo_esq() + (i + 1) as f32 * SEG_W, PILL_TOP + PILL_H)
 }
 fn search_rect() -> RectF {
     let cw = client().0;
-    if leo() {
-        return rf(cw - 142.0, 27.0, cw - 12.0, 47.0);
-    }
-    let r = cw - 8.0;
-    rf((SEG_X + SEG_W * N_TABS as f32 + 10.0).max(r - SEARCH_W), PILL_TOP, r, PILL_TOP + PILL_H)
-}
-fn light_center(k: i32) -> Ponto {
-    if leo() {
-        pt(14.5 + k as f32 * 21.0, 11.0)
+    // semaforos_direita=1: os botões da janela ficam no canto direito e a busca recua para não ficar por baixo deles
+    let recuo = if semaforo::direita() {
+        if leo() { semaforo::faixa_botoes(14.5, 21.0, 7.0) } else { semaforo::faixa_botoes(26.0, 23.0, 7.0) }
     } else {
-        pt(26.0 + k as f32 * 23.0, 25.0)
+        0.0
+    };
+    if leo() {
+        return rf(cw - 142.0 - recuo, 27.0, cw - 12.0 - recuo, 47.0);
+    }
+    let r = cw - 8.0 - recuo;
+    rf((seg_rect(N_TABS - 1).right + 10.0).max(r - SEARCH_W), PILL_TOP, r, PILL_TOP + PILL_H)
+}
+/// os três botões da janela: à esquerda ou, com semaforos_direita=1, no canto direito na ordem do Windows (minimizar,
+/// ampliar, fechar, o fechar na ponta). O desenho, o realce e o clique usam este ponto
+fn light_center(k: i32) -> Ponto {
+    let wd = client().0;
+    if leo() {
+        pt(semaforo::luz_x(k, wd, 14.5, 21.0), 11.0)
+    } else {
+        pt(semaforo::luz_x(k, wd, 26.0, 23.0), 25.0)
     }
 }
 fn seg_pos() -> f32 {
@@ -1317,12 +1381,13 @@ unsafe fn draw_toolbar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
         ln(rt, br, 0.0, TOOLBAR_H - 0.5, cw, TOOLBAR_H - 0.5, 1.0);
     }
     draw_lights(rt, br);
-    text(rt, br, &tr("Monitor de Atividade"), &tf("14b"), rf(108.0, 8.0, PILL_A.left - 6.0, 28.0), pal.text);
-    text(rt, br, &tr("Todos os Processos"), &tf("12"), rf(108.0, 26.0, PILL_A.left - 6.0, 42.0), pal.text2);
-    pill(rt, br, pal, PILL_A);
-    pill(rt, br, pal, PILL_B);
+    let d = recuo_esq();
+    text(rt, br, &tr("Monitor de Atividade"), &tf("14b"), rf(108.0 + d, 8.0, pill_a().left - 6.0, 28.0), pal.text);
+    text(rt, br, &tr("Todos os Processos"), &tf("12"), rf(108.0 + d, 26.0, pill_a().left - 6.0, 42.0), pal.text2);
+    pill(rt, br, pal, pill_a());
+    pill(rt, br, pal, pill_b());
     let sel = selected().is_some();
-    let bx = [300.0f32, 334.0, 377.0];
+    let bx = [300.0 + d, 334.0 + d, 377.0 + d];
     for k in 0..3 {
         let r = btn_rect(k);
         let en = k == 2 || sel;
@@ -1353,7 +1418,7 @@ unsafe fn draw_toolbar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &
                 for i in -1..=1 {
                     rt.FillEllipse(&ell(pt(cx + i as f32 * 4.2, cy), 1.3, 1.3), br);
                 }
-                let ax = 394.0;
+                let ax = 394.0 + recuo_esq();
                 ln(rt, br, ax - 3.2, cy - 1.6, ax, cy + 1.6, 1.4);
                 ln(rt, br, ax, cy + 1.6, ax + 3.2, cy - 1.6, 1.4);
             }
@@ -1556,12 +1621,28 @@ unsafe fn graph(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: RectF, va:
     }
     rt.PopAxisAlignedClip();
 }
-fn stats(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal, r: RectF, rows: &[(String, String, Cor)]) {
+type StatRow = (String, String, Cor);
+const STAT_GAP: f32 = 10.0;
+
+fn stats_width(rows: &[StatRow]) -> f32 {
+    let label = tf("stat");
+    let value = tf("statr");
+    // Reserve espaço para os números variarem sem deslocar o painel a cada amostra.
+    rows.iter().map(|(l, v, _)| {
+        11.5 + text_w(&label, l).ceil() + STAT_GAP + text_w(&value, v).ceil().max(64.0) + 12.0
+    }).fold(0.0, f32::max)
+}
+
+fn stats(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal, r: RectF, rows: &[StatRow]) {
     let rh = 20.0;
-    let mut y = r.top + 5.0;
+    let mut y = r.top + (r.bottom - r.top - rh * rows.len() as f32) / 2.0;
+    let left = r.left + 11.5;
+    let right = r.right - 10.0;
+    let value = tf("statr");
     for (k, (l, v, c)) in rows.iter().enumerate() {
-        text(rt, br, l, &tf("stat"), rf(r.left + 11.5, y, r.right - 10.0, y + rh), pal.text);
-        text(rt, br, v, &tf("statr"), rf(r.left + 11.5, y, r.right - 10.0, y + rh), *c);
+        let split = (right - text_w(&value, v).ceil() - 2.0).max(left + STAT_GAP + 24.0);
+        text(rt, br, l, &tf("stat"), rf(left, y, split - STAT_GAP, y + rh), pal.text);
+        text(rt, br, v, &value, rf(split, y, right, y + rh), *c);
         if k + 1 < rows.len() {
             unsafe { br.SetColor(&if a().dark { col(1.0, 1.0, 1.0, 0.22) } else { col(0.0, 0.0, 0.0, 0.14) }) };
             ln(rt, br, r.left + 8.0, y + rh - 0.5, r.right - 8.0, y + rh - 0.5, 1.0);
@@ -1579,63 +1660,75 @@ unsafe fn draw_panel(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pa
         br.SetColor(&pal.line);
         ln(rt, br, 0.0, top + 0.5, cw, top + 0.5, 1.0);
     }
-    let (bw, bh) = (579.0, 90.0);
-    let (bx, by) = (((cw - bw) / 2.0).round(), top + 12.5);
-    let bxr = rf(bx, by, bx + bw, by + bh);
-    let r0 = if tahoe { 10.0 } else { 6.0 };
-    br.SetColor(&pal.boxc);
-    rt.FillRoundedRectangle(&rr(bxr, r0, r0), br);
-    br.SetColor(&match (tahoe, dark) {
-        (true, true) => col(1.0, 1.0, 1.0, 0.16),
-        (true, false) => col(0.0, 0.0, 0.0, 0.12),
-        (false, true) => col(1.0, 1.0, 1.0, 0.30),
-        (false, false) => col(0.0, 0.0, 0.0, 0.20),
-    });
-    rt.DrawRoundedRectangle(&rr(inflate(bxr, -0.5), r0 - 0.5, r0 - 0.5), br, 1.0, None);
-    let l_ = rf(bx, by, bx + 197.5, by + bh);
-    let m_ = rf(bx + 197.5, by, bx + 381.5, by + bh);
-    let r_ = rf(bx + 381.5, by, bx + bw, by + bh);
-    br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.3) } else { col(0.0, 0.0, 0.0, 0.2) });
-    ln(rt, br, m_.left + 0.5, by, m_.left + 0.5, by + bh, 1.0);
-    ln(rt, br, r_.left + 0.5, by, r_.left + 0.5, by + bh, 1.0);
-    let blue = if dark { col(0.39, 0.82, 1.0, 1.0) } else { col(0.18, 0.56, 0.93, 1.0) };
-    let red = col(1.0, 0.33, 0.30, 1.0);
-    let green = col(0.29, 0.78, 0.36, 1.0);
-    let title_in = |sec: RectF, t: &str| {
+    let panel = |first: &[StatRow], last: &[StatRow], t: &str| {
+        let mem = a().tab == T_MEM;
+        let graph_w = if mem { 197.5 } else { 184.0 };
+        let available = (cw - 24.0 - graph_w).max(200.0);
+        let first_w = stats_width(first).max(if mem { 184.0 } else { 197.5 });
+        let last_w = stats_width(last).max(197.5);
+        let first_w = first_w.min(available - last_w.min(available / 2.0));
+        let last_w = last_w.min(available - first_w);
+        let (bw, bh) = (first_w + graph_w + last_w, 90.0);
+        let mid = if mem { graph_w } else { first_w };
+        let (bx, by) = (((cw - bw) / 2.0).round(), top + 12.5);
+        let bxr = rf(bx, by, bx + bw, by + bh);
+        let r0 = if tahoe { 10.0 } else { 6.0 };
+        br.SetColor(&pal.boxc);
+        rt.FillRoundedRectangle(&rr(bxr, r0, r0), br);
+        br.SetColor(&match (tahoe, dark) {
+            (true, true) => col(1.0, 1.0, 1.0, 0.16),
+            (true, false) => col(0.0, 0.0, 0.0, 0.12),
+            (false, true) => col(1.0, 1.0, 1.0, 0.30),
+            (false, false) => col(0.0, 0.0, 0.0, 0.20),
+        });
+        rt.DrawRoundedRectangle(&rr(inflate(bxr, -0.5), r0 - 0.5, r0 - 0.5), br, 1.0, None);
+        let l_ = rf(bx, by, bx + mid, by + bh);
+        let m_ = rf(bx + mid, by, bx + bw - last_w, by + bh);
+        let r_ = rf(bx + bw - last_w, by, bx + bw, by + bh);
+        br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.3) } else { col(0.0, 0.0, 0.0, 0.2) });
+        ln(rt, br, m_.left + 0.5, by, m_.left + 0.5, by + bh, 1.0);
+        ln(rt, br, r_.left + 0.5, by, r_.left + 0.5, by + bh, 1.0);
+        stats(rt, br, pal, if mem { m_ } else { l_ }, first);
+        stats(rt, br, pal, r_, last);
+        let sec = if mem { l_ } else { m_ };
         text(rt, br, &tr(t), &tf("10c"), rf(sec.left, by + 4.0, sec.right, by + 19.0), pal.text2);
         br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.22) } else { col(0.0, 0.0, 0.0, 0.14) });
         ln(rt, br, sec.left + 12.0, by + 22.5, sec.right - 12.0, by + 22.5, 1.0);
+        rf(sec.left + 12.0, by + 25.0, sec.right - 4.0, by + bh - 2.0)
     };
-    let g = rf(m_.left + 12.0, by + 25.0, m_.right - 4.0, by + bh - 2.0);
+    let blue = if dark { col(0.39, 0.82, 1.0, 1.0) } else { col(0.18, 0.56, 0.93, 1.0) };
+    let red = col(1.0, 0.33, 0.30, 1.0);
+    let green = col(0.29, 0.78, 0.36, 1.0);
     let pc_ = |v: f64| format!("{}%", pct(v));
     let t = pal.text;
     let s = |l: &str, v: String, c: Cor| (tr(l), v, c);
     let co = co();
     match a().tab {
         T_CPU => {
-            stats(rt, br, pal, l_, &[s("Sistema:", pc_(co.cpu_sys), red), s("Usuário:", pc_(co.cpu_user), blue), s("Inativo:", pc_(co.cpu_idle), t)]);
-            title_in(m_, "CARGA DA CPU");
+            let g = panel(
+                &[s("Sistema:", pc_(co.cpu_sys), red), s("Usuário:", pc_(co.cpu_user), blue), s("Inativo:", pc_(co.cpu_idle), t)],
+                &[s("Threads:", thousands(co.threads_total as u64), t), s("Processos:", thousands(co.proc_count as u64), t)],
+                "CARGA DA CPU",
+            );
             graph(rt, br, g, &co.h_cpu_user, blue, Some(&co.h_cpu_sys), red, false, true);
-            stats(rt, br, pal, r_, &[s("Threads:", thousands(co.threads_total as u64), t), s("Processos:", thousands(co.proc_count as u64), t)]);
         }
         T_MEM => {
-            title_in(l_, "PRESSÃO DE MEMÓRIA");
             let pcor = match co.press.nivel {
                 0 => green,
                 1 => col(0.98, 0.78, 0.18, 1.0),
                 _ => red,
             };
-            graph(rt, br, rf(l_.left + 12.0, by + 25.0, l_.right - 4.0, by + bh - 2.0), &co.h_mem, pcor, None, pcor, false, false);
             let page = co.pi.PageSize as f64;
             let used = co.ms.ullTotalPhys - co.ms.ullAvailPhys;
             let swap = (co.pi.CommitTotal as f64 * page - used as f64).max(0.0);
-            stats(rt, br, pal, m_, &[s("Memória Física:", bytes(co.ms.ullTotalPhys as f64), t), s("Memória Usada:", bytes(used as f64), t), s("Arquivos em Cache:", bytes(co.pi.SystemCache as f64 * page), t), s("Swap Usado:", bytes(swap), t)]);
-            stats(rt, br, pal, r_, &[s("Memória de Apps:", bytes(co.app_mem as f64), t), s("Memória do Kernel:", bytes(co.pi.KernelTotal as f64 * page), t), s("Comprimida:", bytes(co.compressed as f64), t)]);
+            let g = panel(
+                &[s("Memória Física:", bytes(co.ms.ullTotalPhys as f64), t), s("Memória Usada:", bytes(used as f64), t), s("Arquivos em Cache:", bytes(co.pi.SystemCache as f64 * page), t), s("Swap Usado:", bytes(swap), t)],
+                &[s("Memória de Apps:", bytes(co.app_mem as f64), t), s("Memória do Kernel:", bytes(co.pi.KernelTotal as f64 * page), t), s("Comprimida:", bytes(co.compressed as f64), t)],
+                "PRESSÃO DE MEMÓRIA",
+            );
+            graph(rt, br, g, &co.h_mem, pcor, None, pcor, false, false);
         }
         T_ENERGY => {
-            stats(rt, br, pal, l_, &[s("Impacto Energético:", pct(co.energy_total), t), s("Processos:", thousands(co.proc_count as u64), t)]);
-            title_in(m_, "IMPACTO ENERGÉTICO");
-            graph(rt, br, g, &co.h_energy, blue, None, blue, false, false);
             let mut ps = SYSTEM_POWER_STATUS::default();
             let _ = GetSystemPowerStatus(&mut ps);
             let charge = if ps.BatteryLifePercent <= 100 && ps.BatteryFlag != 128 { format!("{}%", ps.BatteryLifePercent) } else { tr("Sem bateria") };
@@ -1645,19 +1738,28 @@ unsafe fn draw_panel(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pa
                 _ => "—".into(),
             };
             let left = if ps.BatteryLifeTime != u32::MAX { format!("{}:{:02}", ps.BatteryLifeTime / 3600, ps.BatteryLifeTime / 60 % 60) } else { "—".into() };
-            stats(rt, br, pal, r_, &[s("Carga Restante:", charge, t), s("Alimentação:", source, t), s("Tempo Restante:", left, t)]);
+            let g = panel(
+                &[s("Impacto Energético:", pct(co.energy_total), t), s("Processos:", thousands(co.proc_count as u64), t)],
+                &[s("Carga Restante:", charge, t), s("Alimentação:", source, t), s("Tempo Restante:", left, t)],
+                "IMPACTO ENERGÉTICO",
+            );
+            graph(rt, br, g, &co.h_energy, blue, None, blue, false, false);
         }
         T_DISK => {
-            stats(rt, br, pal, l_, &[s("Leituras:", thousands(co.rd_ops), t), s("Gravações:", thousands(co.wr_ops), t), s("Leituras/s:", thousands(co.rd_ops_sec.round() as u64), blue), s("Gravações/s:", thousands(co.wr_ops_sec.round() as u64), red)]);
-            title_in(m_, "IO");
+            let g = panel(
+                &[s("Leituras:", thousands(co.rd_ops), t), s("Gravações:", thousands(co.wr_ops), t), s("Leituras/s:", thousands(co.rd_ops_sec.round() as u64), blue), s("Gravações/s:", thousands(co.wr_ops_sec.round() as u64), red)],
+                &[s("Dados lidos:", bytes(co.rd_bytes as f64), t), s("Dados gravados:", bytes(co.wr_bytes as f64), t), s("Dados lidos/s:", bytes(co.rd_bytes_sec), blue), s("Dados gravados/s:", bytes(co.wr_bytes_sec), red)],
+                "IO",
+            );
             graph(rt, br, g, &co.h_rd, blue, Some(&co.h_wr), red, true, false);
-            stats(rt, br, pal, r_, &[s("Dados lidos:", bytes(co.rd_bytes as f64), t), s("Dados gravados:", bytes(co.wr_bytes as f64), t), s("Dados lidos/s:", bytes(co.rd_bytes_sec), blue), s("Dados gravados/s:", bytes(co.wr_bytes_sec), red)]);
         }
         T_NET => {
-            stats(rt, br, pal, l_, &[s("Pacotes recebidos:", thousands(co.pkt_in), t), s("Pacotes enviados:", thousands(co.pkt_out), t), s("Pacotes receb./s:", thousands(co.pkt_in_sec.round() as u64), blue), s("Pacotes env./s:", thousands(co.pkt_out_sec.round() as u64), red)]);
-            title_in(m_, "PACOTES");
+            let g = panel(
+                &[s("Pacotes recebidos:", thousands(co.pkt_in), t), s("Pacotes enviados:", thousands(co.pkt_out), t), s("Pacotes receb./s:", thousands(co.pkt_in_sec.round() as u64), blue), s("Pacotes env./s:", thousands(co.pkt_out_sec.round() as u64), red)],
+                &[s("Dados recebidos:", bytes(co.net_in as f64), t), s("Dados enviados:", bytes(co.net_out as f64), t), s("Dados receb./s:", bytes(co.net_in_sec), blue), s("Dados env./s:", bytes(co.net_out_sec), red)],
+                "PACOTES",
+            );
             graph(rt, br, g, &co.h_net_in, blue, Some(&co.h_net_out), red, true, false);
-            stats(rt, br, pal, r_, &[s("Dados recebidos:", bytes(co.net_in as f64), t), s("Dados enviados:", bytes(co.net_out as f64), t), s("Dados receb./s:", bytes(co.net_in_sec), blue), s("Dados env./s:", bytes(co.net_out_sec), red)]);
         }
         _ => {
             let mut name = if co.gpu_name.is_empty() { "—".to_string() } else { co.gpu_name.clone() };
@@ -1666,16 +1768,18 @@ unsafe fn draw_panel(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pa
                     name = name[p.len()..].to_string();
                 }
             }
-            stats(rt, br, pal, l_, &[s("Placa:", name, t), s("Uso:", pc_(co.gpu_total), blue), s("Memória da GPU:", bytes(co.gpu_used_mem as f64), t), s("Total:", bytes(co.gpu_total_mem as f64), t)]);
-            title_in(m_, "USO DA GPU");
-            graph(rt, br, g, &co.h_gpu, blue, None, blue, false, false);
             let mut eng: Vec<(&String, &f64)> = co.engines.iter().collect();
             eng.sort_by(|x, y| y.1.partial_cmp(x.1).unwrap_or(std::cmp::Ordering::Equal));
             let mut rows: Vec<(String, String, Cor)> = eng.iter().take(4).map(|(e, v)| (format!("{e}:"), pc_(**v), t)).collect();
             if rows.is_empty() {
                 rows.push((tr("Motores:"), "—".into(), t));
             }
-            stats(rt, br, pal, r_, &rows);
+            let g = panel(
+                &[s("Placa:", name, t), s("Uso:", pc_(co.gpu_total), blue), s("Memória da GPU:", bytes(co.gpu_used_mem as f64), t), s("Total:", bytes(co.gpu_total_mem as f64), t)],
+                &rows,
+                "USO DA GPU",
+            );
+            graph(rt, br, g, &co.h_gpu, blue, None, blue, false, false);
         }
     }
 }
@@ -1858,7 +1962,9 @@ unsafe fn render_into(rt: &ID2D1RenderTarget) {
         rt.Clear(Some(&pal.bg));
     }
     let Ok(br) = rt.CreateSolidColorBrush(&pal.bg, None) else { return };
-    a().scroll = a().scroll.clamp(0.0, max_scroll());
+    if !comum::liquido::rolando(&a().scroll) {
+        a().scroll = a().scroll.clamp(0.0, max_scroll()); // (a mola com elástico cuida enquanto anda)
+    }
     draw_rows(rt, &br, &pal);
     draw_header(rt, &br, &pal);
     draw_panel(rt, &br, &pal);
@@ -2121,8 +2227,8 @@ fn hit_test_nc(h: HWND, l: LPARAM) -> LRESULT {
         }
         let q = pt(p.x as f32 / s, p.y as f32 / s);
         if q.y < TOOLBAR_H && a().sheet == Sheet::None {
-            let segs = if leo() { q.x >= seg_rect(0).left && q.x < seg_rect(N_TABS - 1).right && q.y >= 22.0 } else { q.x >= SEG_X && q.x < SEG_X + N_TABS as f32 * SEG_W };
-            let control = (q.x < 82.0 && (!leo() || q.y < 22.0)) || inr(&search_rect(), q) || (0..3).any(|k| inr(&btn_rect(k), q)) || segs;
+            let segs = q.x >= seg_rect(0).left && q.x < seg_rect(N_TABS - 1).right && (!leo() || q.y >= 22.0);
+            let control = ((!leo() || q.y < 22.0) && (0..3).any(|k| (q.x - light_center(k).x).abs() <= 10.0)) || inr(&search_rect(), q) || (0..3).any(|k| inr(&btn_rect(k), q)) || segs;
             if !control {
                 return LRESULT(HTCAPTION as isize);
             }
@@ -2207,12 +2313,17 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 apply_theme();
                 invalidate();
             }
-            WM_TIMER => match w_.0 {
-                T_SAMPLE => {
-                    SetTimer(h, T_SAMPLE, SAMPLE_MS, None);
-                    sample();
+            WM_SAMPLE => {
+                let done = SAMPLED.lock().unwrap().take();
+                if let Some(col) = done {
+                    *co() = col;
                     build_rows();
                     invalidate();
+                }
+            }
+            WM_TIMER => match w_.0 {
+                T_SAMPLE => {
+                    SetTimer(h, T_SAMPLE, if request_sample() { SAMPLE_MS } else { SAMPLE_RETRY_MS }, None);
                 }
                 2 if a().search_focus => invalidate(),
                 T_SEG => {
@@ -2231,7 +2342,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 7 => {
                     // --foto: depois de duas amostras
                     let _ = KillTimer(h, 7);
-                    sample();
+                    sample(co());
                     build_rows();
                     foto_salvar();
                     let _ = DestroyWindow(h);
@@ -2240,7 +2351,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             },
             WM_MOUSEWHEEL => {
                 if a().sheet == Sheet::None {
-                    a().scroll -= wheel_delta(w_) / 120.0 * ROW_H * 3.0;
+                    // rolagem com mola (Animações líquidas); o limite continua no desenho
+                    comum::liquido::rolar_campo(&mut a().scroll, -wheel_delta(w_) / 120.0 * ROW_H * 3.0, max_scroll(), h);
                     invalidate();
                 }
             }
@@ -2249,8 +2361,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
                 let hb = (0..3).rev().find(|&k| inr(&btn_rect(k), p)).unwrap_or(-1);
-                let hl = p.x < 82.0 && p.y < TOOLBAR_H;
-                ampliacao::verde(h, hl && (58.0..81.0).contains(&p.x));
+                let hl = p.y < TOOLBAR_H && (0..3).any(|k| (p.x - light_center(k).x).abs() <= 10.0);
+                let verde = light_center(2);
+                ampliacao::verde(h, hl && (p.x - verde.x).abs() <= 12.0);
                 if hb != a().hover_btn || hl != a().hover_lights {
                     a().hover_btn = hb;
                     a().hover_lights = hl;
@@ -2587,15 +2700,18 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(h, &mg);
         apply_theme();
         let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-        gpu_init();
-        sample();
+        gpu_init(&mut a().co);
+        sample(&mut a().co);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        sample(); // segunda amostra: já com % de CPU
+        sample(&mut a().co); // segunda amostra: já com % de CPU
         build_rows();
         if foto.is_some() {
             SetTimer(h, 7, 2000, None);
         } else {
             let _ = ShowWindow(h, SW_SHOWNORMAL);
+            let mut col = std::mem::take(&mut a().co);
+            a().co = snapshot(&mut col);
+            start_sampler(h, col);
             SetTimer(h, T_SAMPLE, SAMPLE_MS, None);
             SetTimer(h, 3, 500, None);
         }
@@ -2604,5 +2720,33 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_leaves_the_buffer_with_the_sampler() {
+        let mut col = Coleta { buf: vec![0; 64], cpu_user: 12.5, samples: 4, ..Default::default() };
+        col.procs.insert(9, Proc { pid: 9, name: "n".into(), ..Default::default() });
+        let copy = snapshot(&mut col);
+        assert!(copy.buf.is_empty() && col.buf.len() == 64);
+        assert_eq!((copy.cpu_user, copy.samples, copy.procs[&9].name.as_str()), (12.5, 4, "n"));
+    }
+
+    #[test]
+    fn samples_off_the_ui_thread() {
+        let h = || vec![0.0; HIST];
+        let mut col = Coleta { first: true, h_cpu_sys: h(), h_cpu_user: h(), h_mem: h(), h_energy: h(), h_rd: h(), h_wr: h(), h_net_in: h(), h_net_out: h(), h_gpu: h(), ..Default::default() };
+        let col = std::thread::spawn(move || {
+            sample(&mut col);
+            col
+        })
+        .join()
+        .unwrap();
+        assert_eq!(col.samples, 1);
+        assert!(col.procs.contains_key(&std::process::id()));
     }
 }

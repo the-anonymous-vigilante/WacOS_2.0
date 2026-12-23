@@ -85,11 +85,14 @@ fn config() -> String {
     let f = comum::temperatura::fahrenheit(comum::ajustes::ler_padrao().get("temperatura").map(String::as_str).unwrap_or("auto"));
     // --foto: a janela não tem a DLL, mas a foto mostra o espaço dos semáforos como na janela de verdade
     let luzes = bar() > 0.0 || (app2d::modo_foto() && if teste.is_some() { modo != "plano" } else { semaforo::liquid() });
+    // semaforos_direita=1: os três botões da DLL ficam no canto direito da barra (a página não deixa nada ali)
+    let dir = semaforo::direita();
     let (nome, email, foto) = conta();
     format!(
-        "window.__wacos={{modo:{},luzes:{},fahrenheit:{},exemplo:{},conta:{{nome:{},email:{},foto:{}}},t:{{{}}}}};\n",
+        "window.__wacos={{modo:{},luzes:{},dir:{},fahrenheit:{},exemplo:{},conta:{{nome:{},email:{},foto:{}}},t:{{{}}}}};\n",
         js_str(modo),
         luzes,
+        dir,
         f,
         app2d::modo_foto(),
         js_str(&nome),
@@ -234,7 +237,9 @@ fn criar_web(h: HWND) {
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         opts.set_language(comum::idioma::INFO[comum::idioma::current()].locale.to_string());
-        opts.set_additional_browser_arguments("--disable-features=msSmartScreenProtection,Translate".to_string());
+        // "Animações líquidas": rolagem suave e elástico do Chromium nos painéis do mapa (o mapa já tem inércia própria)
+        let liq = comum::liquido::ligado() && !comum::liquido::reduzir_movimento();
+        opts.set_additional_browser_arguments(if liq { "--disable-features=msSmartScreenProtection,Translate --enable-smooth-scrolling --enable-features=ElasticOverscroll".to_string() } else { "--disable-features=msSmartScreenProtection,Translate".to_string() });
     }
     let hw = h.0 as isize;
     let pronto = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |res, env| {

@@ -333,7 +333,8 @@ fn editor_shown() -> bool {
 }
 fn tool_start() -> f32 {
     if a().side_hidden {
-        128.0
+        // sem a faixa dos três botões à esquerda (79 pt, semaforos_direita=1), a barra começa logo depois do botão
+        semaforo::faixa_esq() + 49.0
     } else {
         side_w()
     }
@@ -436,7 +437,7 @@ fn short_date(ft: u64) -> String {
     let s = local(ft);
     let (d, t) = (day_of(ft), day_of(now()));
     if d == t {
-        format!("{:02}:{:02}", s.wHour, s.wMinute)
+        comum::ajustes::hora_curta(s.wHour, s.wMinute) // issue #369: segue o formato de 12/24 h dos Ajustes
     } else if d == t - 1 {
         tr("Ontem")
     } else if t - d < 7 && t > d {
@@ -449,7 +450,7 @@ fn short_date(ft: u64) -> String {
 pub fn long_date(ft: u64) -> String {
     let s = local(ft);
     if idioma::pt() {
-        format!("{} de {} de {} às {:02}:{:02}", s.wDay, MONTHS[(s.wMonth as usize).clamp(1, 12) - 1], s.wYear, s.wHour, s.wMinute)
+        format!("{} de {} de {} às {}", s.wDay, MONTHS[(s.wMonth as usize).clamp(1, 12) - 1], s.wYear, comum::ajustes::hora_curta(s.wHour, s.wMinute))
     } else {
         idioma::date_time(&s, 0)
     }
@@ -687,7 +688,36 @@ fn hit_card(p: Ponto) -> i32 {
 
 // ---- botões das barras de ferramentas
 fn layout_buttons() {
+    layout_buttons0();
+    sem_sobrepor();
+}
+/// Discord (cà lem, 16/12): com a janela estreita, os botões da barra ficavam uns por cima dos outros (o escrever nota
+/// embaixo dos da direita, o campo de busca por cima deles). Na ordem de importância, cada botão só fica se não encostar
+/// num que já ficou
+fn sem_sobrepor() {
+    let ordem = [B::Sidebar, B::Folder, B::List, B::Gallery, B::Back, B::More, B::Trash, B::Compose, B::Search, B::Share, B::EdMore, B::Format, B::Check, B::Lock, B::Table, B::Collab, B::Audio, B::Attach, B::Media, B::Markup, B::Writing];
+    let mut ficam: Vec<RectF> = Vec::new();
+    if a().search_open {
+        ficam.push(a().search_rect);
+    }
+    let toca = |x: &RectF, y: &RectF| x.left < y.right - 1.0 && y.left < x.right - 1.0; // encostados (os do grupo ficam a 0,5 pt) não contam
+    for b in ordem {
+        if !btn(b).shown {
+            continue;
+        }
+        let r = btn(b).r;
+        if ficam.iter().any(|f| toca(&r, f)) {
+            btn(b).shown = false;
+        } else {
+            ficam.push(r);
+        }
+    }
+}
+fn layout_buttons0() {
     let (cw, _) = client_dip();
+    // semaforos_direita=1: os três botões vão para o canto direito e a barra deixa essa faixa livre (o conteúdo
+    // ancorado na direita sai de baixo deles)
+    let dir = if semaforo::direita() { semaforo::faixa_botoes(23.0, 23.0, 7.0) } else { 0.0 };
     a().btn = vec![BtnInfo { enabled: true, ..Default::default() }; B_ALL.len()];
     let put = |b: B, cx: f32, glyph: &'static str, w: f32, gw: f32, gh: f32, chev: bool| {
         *btn(b) = BtnInfo { r: rf(cx - w / 2.0, TOOL_CY - 14.0, cx + w / 2.0, TOOL_CY + 14.0), shown: true, enabled: true, glyph, chevron: chev, gw, gh };
@@ -700,9 +730,10 @@ fn layout_buttons() {
     let ed_cur = note(editor::current());
     if a().quick {
         // Nota Rápida: bolinhas, Aa e lista de verificação; compartilhar à direita
-        put(B::Format, 112.0, "textformat", 34.0, 20.0, 13.0, false);
-        put(B::Check, 152.0, "checklist", 32.0, 17.0, 15.0, false);
-        put(B::Share, cw - 26.0, "square.and.arrow.up", 32.0, 14.0, 17.0, false);
+        let f = semaforo::faixa_esq();
+        put(B::Format, f + 33.0, "textformat", 34.0, 20.0, 13.0, false);
+        put(B::Check, f + 73.0, "checklist", 32.0, 17.0, 15.0, false);
+        put(B::Share, cw - 26.0 - dir, "square.and.arrow.up", 32.0, 14.0, 17.0, false);
         let ed = ed_cur.is_some();
         for b in [B::Format, B::Check, B::Share] {
             btn(b).enabled = ed;
@@ -710,14 +741,14 @@ fn layout_buttons() {
         return;
     }
     let sh = a().side_hidden;
-    put(B::Sidebar, if sh { 104.0 } else { 108f32.min(side_w() - 22.0) }, "sidebar.left", 32.0, 18.0, 14.0, false);
+    put(B::Sidebar, if sh { semaforo::faixa_esq() + 25.0 } else { 108f32.min(side_w() - 22.0) }, "sidebar.left", 32.0, 18.0, 14.0, false);
     let gg = mac26();
     if gg {
         if !sh {
             round(B::Sidebar, side_w() - 26.0, "sidebar.left", 36.0, 18.0, 14.0);
             round(B::Folder, side_w() - 70.0, "folder.badge.plus", 36.0, 19.0, 14.0);
         } else {
-            round(B::Sidebar, 104.0, "sidebar.left", 36.0, 18.0, 14.0);
+            round(B::Sidebar, semaforo::faixa_esq() + 25.0, "sidebar.left", 36.0, 18.0, 14.0);
         }
     }
     let l0 = tool_start();
@@ -752,7 +783,7 @@ fn layout_buttons() {
             round(B::More, list_r() - 28.0, "", 36.0, 16.0, 4.0);
         }
     }
-    let e1 = cw;
+    let e1 = cw - dir;
     let ed = editor_shown() && ed_cur.as_ref().map(|n| n.folder != "apagadas").unwrap_or(false);
     let tem = ed_cur.is_some();
     let composeok = a().folder != "apagadas" || searching();
@@ -824,10 +855,17 @@ fn hit_btn(p: Ponto) -> i32 {
     a().btn.iter().position(|b| b.shown && inr(&b.r, p)).map(|i| i as i32).unwrap_or(-1)
 }
 fn light_center(k: i32) -> Ponto {
-    pt(23.0 + k as f32 * 23.0, TOOL_CY)
+    // semaforos_direita=1: espelhados a partir da borda direita, na ordem do Windows (o fechar na ponta)
+    pt(semaforo::luz_x(k, client_dip().0, 23.0, 23.0), TOOL_CY)
 }
 fn over_lights(p: Ponto) -> bool {
-    p.x >= 10.0 && p.x < 82.0 && (p.y - TOOL_CY).abs() <= 10.0
+    let (l, r) = if semaforo::direita() {
+        let cw = client_dip().0;
+        (cw - 82.0, cw - 10.0)
+    } else {
+        (10.0, 82.0)
+    };
+    p.x >= l && p.x < r && (p.y - TOOL_CY).abs() <= 10.0
 }
 
 // ---- desenho
@@ -2800,7 +2838,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 paint();
                 let _ = EndPaint(h, &ps);
             }
-            WM_WINDOWPOSCHANGED => sombra_update(),
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                return DefWindowProcW(h, m, w_, l); // WM_SIZE e WM_MOVE (sem isso, maximizada, o desenho ficava do tamanho antigo no canto)
+            }
             WM_ACTIVATE => {
                 a().active = loword(w_.0) != WA_INACTIVE;
                 if let Some(sh) = SOMBRA.get().as_mut() {
@@ -2861,10 +2902,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if editor_shown() && p.x >= ed_l() {
                     editor::on_wheel(dy);
                 } else if p.x < side_w() {
-                    a().side_scroll = (a().side_scroll - dy).max(0.0);
+                    comum::liquido::rolar_campo(&mut a().side_scroll, -dy, f32::MAX / 4.0, h); // mola (Animações líquidas)
                 } else {
                     let mx = ((if a().gallery { a().gallery_h } else { a().rows_h }) - client_dip().1).max(0.0);
-                    a().list_scroll = (a().list_scroll - dy).clamp(0.0, mx);
+                    comum::liquido::rolar_campo(&mut a().list_scroll, -dy, mx, h); // mola e elástico (Animações líquidas)
                 }
                 invalidate();
             }
@@ -2908,7 +2949,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 let hb = if p.y < TOOLBAR_H { hit_btn(p) } else { -1 };
                 let hl = over_lights(p);
-                ampliacao::verde(h, hl && (58.0..81.0).contains(&p.x));
+                ampliacao::verde(h, hl && (p.x - light_center(2).x).abs() <= 12.0);
                 if hb != a().hover_btn || hl != a().hover_lights {
                     a().hover_btn = hb;
                     a().hover_lights = hl;

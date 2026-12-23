@@ -25,14 +25,14 @@ use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::Accessibility::*;
-use comum::windows::Win32::UI::HiDpi::GetDpiForWindow;
+use comum::windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
 use crate::{anim, apps, dock, liquid, log, mesa, revelar, shell, ui};
 
 const MAX_STRIPS: i32 = 120; // uma faixa a cada ~5 px de janela: a curva do funil sem degraus
-const DURATION: f32 = 0.58; // s, com a curva padrão do Mac (era 0,42: rápido demais)
+pub(crate) const DURATION: f32 = 0.52; // s, ritmo equilibrado do efeito Gênio no macOS
 const WM_GN_FRAME: u32 = WM_APP + 90;
 const WM_GN_MEDIA: u32 = WM_APP + 91;
 const MAX_LEVELS: usize = 6;
@@ -68,6 +68,8 @@ struct Anim {
     escala: bool,
     /// s: DURATION vezes a velocidade das animações (anim_velocidade), fixa durante a animação
     dur: f32,
+    /// onde a animação começa (0 = na tela, 1 = no Dock): uma volta no meio sai de onde a outra estava
+    inicio: f32,
 }
 #[derive(Clone, Copy)]
 struct Lembrada {
@@ -124,6 +126,8 @@ struct S {
     changed_anim: bool,
     lembradas: HashMap<isize, Lembrada>,
     pause_until: u32,
+    last_min_at: f64,
+    last_min_hwnd: HWND,
     c: Comp,
 }
 static SS: Global<Option<S>> = Global::new(None);
@@ -141,7 +145,7 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 /// restaurar: a janela de verdade volta escondida atrás da camada (o app tem tempo de redesenhar)
-fn real_back() {
+pub(crate) fn real_back() {
     let st = s();
     if st.a.real_back || !unsafe { IsWindow(st.a.target).as_bool() } {
         return;
@@ -178,11 +182,13 @@ fn finish() {
     end_common();
 }
 /// o fim das duas versões: a janela volta (restaurar sem ter voltado) e o Dock se atualiza
-fn end_common() {
+pub(crate) fn end_common() {
+    hide_cap();
     let st = s();
     let h = st.a.target;
     let (restore, rb) = (st.a.restore, st.a.real_back);
     st.a.target = HWND::default();
+    GENIO_ALVO.store(0, std::sync::atomic::Ordering::Relaxed);
     if restore && unsafe { IsWindow(h).as_bool() } && !rb {
         shell::restaurar(h);
         unsafe {
@@ -192,12 +198,15 @@ fn end_common() {
     apps::refresh();
     dock::update(); // a miniatura entra (ou sai) do Dock só agora
 }
+pub(crate) fn genie_fade(p: f32) -> f32 {
+    1.0 - smooth(0.88, 1.0, p)
+}
 /// opacidade da janela inteira no instante p: some de todo ao entrar no Dock (issue #16); a escala some mais cedo
 fn fade_of(p: f32) -> f32 {
     if s().a.escala {
         1.0 - smooth(0.55, 1.0, p)
     } else {
-        1.0 - smooth(0.75, 1.0, p)
+        genie_fade(p)
     }
 }
 /// Efeito escala: o retângulo da janela no instante p, do lugar dela até o lugar no Dock (no tamanho que cabe nele, sem
@@ -214,8 +223,13 @@ fn scale_rect(p: f32) -> (f32, f32, f32, f32) {
     let t = w_.top as f32 + (ty - w_.top as f32) * p;
     (l, t, ww + (tw - ww) * p, wh + (th - wh) * p)
 }
+/// curva S senoidal profunda (gargalo de garrafa do Gênio no macOS): larga no topo, aperta fundo perto do Dock
+fn genie_scurve(u: f32) -> f32 {
+    let us = clamp01(u).powf(1.22);
+    0.5 - 0.5 * (std::f32::consts::PI * us).cos()
+}
 /// onde fica a faixa [v0, v1] da janela (v = 0 no alto, 1 no pé) no instante p (0 = janela na tela, 1 = no Dock)
-fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     let a = &s().a;
     if a.escala {
         let (l, t, w_, h) = scale_rect(p);
@@ -223,16 +237,25 @@ fn strip_at(p: f32, v0: f32, v1: f32) -> (f32, f32, f32, f32) {
     }
     let (w_, sl) = (a.win, a.slot);
     let (wh, sh) = ((w_.bottom - w_.top) as f32, (sl.bottom - sl.top) as f32);
-    let down = sl.top as f32 - w_.top as f32;
-    let funnel = smooth(0.0, 0.35, p);
+    // Fase 1 (0..0.42): as laterais curvam fundo em S em direção ao ícone do Dock enquanto o topo ainda segura
+    let f_t = clamp01(p / 0.42);
+    let funnel = 0.5 - 0.5 * (std::f32::consts::PI * f_t).cos();
+    // Fase 2: o pé entra cedo (0.06..0.80) e o topo espera o funil abrir (0.34..1.00), escorrendo com aceleração
     let ypos = |v: f32| {
-        let k = smooth(0.05 + (1.0 - v) * 0.35, 1.0, p);
-        w_.top as f32 + v * wh + ((sl.top as f32 + v * sh) - (w_.top as f32 + v * wh)) * k
+        let start = 0.34 * (1.0 - v) + 0.06 * v;
+        let end = 1.00 * (1.0 - v) + 0.80 * v;
+        let u = clamp01((p - start) / (end - start));
+        let k = anim::bezier(u, 0.32, 0.0, 0.22, 1.0);
+        let y0 = w_.top as f32 + v * wh;
+        let y1 = sl.top as f32 + v * sh;
+        y0 + (y1 - y0) * k
     };
     let (ya, yb) = (ypos(v0), ypos(v1));
     let ym = (ya + yb) / 2.0;
-    let cc = if down > 1.0 { smooth(w_.top as f32, sl.top as f32, ym) } else { 1.0 };
-    let k = cc * funnel;
+    let y_top = w_.top as f32;
+    let y_bot = (sl.top as f32).max(y_top + 40.0);
+    let u_y = clamp01((ym - y_top) / (y_bot - y_top));
+    let k = genie_scurve(u_y) * funnel;
     (w_.left as f32 + (sl.left - w_.left) as f32 * k, w_.right as f32 + (sl.right - w_.right) as f32 * k, ya, yb)
 }
 
@@ -316,7 +339,39 @@ fn curve(v: &[f32], dur: f32) -> Option<IDCompositionAnimation> {
         Some(an)
     }
 }
-fn hide_cap() {
+static HIDE_CAP_SLOT: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Option<(isize, u32, u32)>>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+pub(crate) fn schedule_async_flush_post(hwnd: HWND, msg: u32, gen: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let shared = HIDE_CAP_SLOT.get_or_init(|| {
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(None::<(isize, u32, u32)>), std::sync::Condvar::new()));
+        let bg = pair.clone();
+        let _ = std::thread::Builder::new().name("genio-hide-cap".into()).spawn(move || {
+            let (lock, cv) = &*bg;
+            loop {
+                let job = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_none() {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    guard.take().unwrap()
+                };
+                unsafe {
+                    let _ = DwmFlush();
+                    let _ = PostMessageW(HWND(job.0 as *mut _), job.1, WPARAM(job.2 as usize), LPARAM(0));
+                }
+            }
+        });
+        pair
+    });
+    let (lock, cv) = &**shared;
+    *lock.lock().unwrap() = Some((hwnd.0 as isize, msg, gen));
+    cv.notify_one();
+}
+
+pub(crate) fn hide_cap() {
     let cm = c();
     if cm.cap_th != 0 {
         unsafe {
@@ -713,19 +768,110 @@ fn medir_margens(px: &[u32], w_: i32, hh: i32, max: i32) -> (i32, i32, i32, i32)
     let b = (0..max.min(hh / 4)).take_while(|&y| row(hh - 1 - y)).count() as i32;
     (l, t, r, b)
 }
-fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
+unsafe extern "system" fn barra_cb(w_: HWND, l: LPARAM) -> BOOL {
+    let b = &mut *(l.0 as *mut (HWND, HWND));
+    if GetWindow(w_, GW_OWNER).unwrap_or_default() != b.0 {
+        return TRUE;
+    }
+    let mut cl = [0u16; 32];
+    let n = GetClassNameW(w_, &mut cl);
+    if String::from_utf16_lossy(&cl[..n.max(0) as usize]) == "MacJanelaBarra" {
+        b.1 = w_;
+        return FALSE;
+    }
+    TRUE
+}
+/// a faixa do Mac (janela separada, modo 1) não entra na foto da janela: sem ela, o gênio mostrava o desenho de
+/// título do próprio app (WinUI: título à esquerda e fechar à direita) que a faixa cobre na tela. Compõe a faixa
+/// por cima da foto, no lugar dela. Com a faixa ainda na tela (minimizar: ela só some depois da foto, ver
+/// comp_start), a cópia é da tela mesma (BitBlt): é a faixa já composta sobre a barra do app, com o alfa certo.
+/// Escondida (restaurar, ou outra janela por cima dela), o PrintWindow dela devolve o desenho pré-multiplicado
+/// sobre preto e o alfa todo 255 (medido 14/12/2026, visível e escondida dão os mesmos pixels): o preto puro é
+/// o transparente e fica de fora; o resto entra opaco. Uma barra pintada de preto puro perde o fundo nesse
+/// caminho, mas os botões e o título entram
+fn compoe_barra(h: HWND, px: &mut [u32], w_: i32, hh: i32, win: RECT) {
+    unsafe {
+        let mut b = (h, HWND::default());
+        let _ = EnumWindows(Some(barra_cb), LPARAM(&mut b as *mut _ as isize));
+        let barra = b.1;
+        if barra.0.is_null() {
+            return;
+        }
+        let mut br = RECT::default();
+        if GetWindowRect(barra, &mut br).is_err() {
+            return;
+        }
+        let (bw, bh) = (br.right - br.left, br.bottom - br.top);
+        let (dx, dy) = (br.left - win.left, br.top - win.top);
+        if bw <= 0 || bh <= 0 || bw > 16384 || bh > 16384 || dx < -bw || dy < -bh || dx >= w_ || dy >= hh {
+            return;
+        }
+        // a faixa está à mostra, sem outra janela por cima dos botões e do título?
+        let na_tela = IsWindowVisible(barra).as_bool()
+            && [(br.left + 24, (br.top + br.bottom) / 2), ((br.left + br.right) / 2, (br.top + br.bottom) / 2)].iter().all(|&(x, y)| {
+                let sob = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+                sob == barra || sob == h
+            });
+        let sdc = GetDC(None);
+        let mdc = CreateCompatibleDC(sdc);
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: bw, biHeight: -bh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(mdc, bm);
+            let ok = if na_tela {
+                BitBlt(mdc, 0, 0, bw, bh, sdc, br.left, br.top, SRCCOPY | CAPTUREBLT).is_ok()
+            } else {
+                PrintWindow(barra, mdc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool()
+            };
+            if ok {
+                let _ = GdiFlush();
+                let src = std::slice::from_raw_parts(bits as *const u32, (bw * bh) as usize);
+                let mut postos = 0usize;
+                for y in 0..bh {
+                    let ty = dy + y;
+                    if ty < 0 || ty >= hh {
+                        continue;
+                    }
+                    for x in 0..bw {
+                        let tx = dx + x;
+                        if tx < 0 || tx >= w_ {
+                            continue;
+                        }
+                        let sp = src[(y * bw + x) as usize];
+                        if !na_tela && sp & 0xFF_FFFF == 0 {
+                            continue; // o transparente do PrintWindow
+                        }
+                        px[(ty * w_ + tx) as usize] = sp | 0xFF00_0000;
+                        postos += 1;
+                    }
+                }
+                log!("gênio: faixa composta na foto ({}, {postos} px)", if na_tela { "tela" } else { "print" });
+            }
+            SelectObject(mdc, old);
+            let _ = DeleteObject(bm);
+        }
+        let _ = DeleteDC(mdc);
+        ReleaseDC(None, sdc);
+    }
+}
+pub(crate) fn capture_raw(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32, f32)> {
     let st = s();
     if c().cap_th != 0 {
         hide_cap();
     }
     let cap = c().cap;
+    if cap.0.is_null() {
+        return None;
+    }
     unsafe {
         let th = DwmRegisterThumbnail(cap, h).ok()?;
         c().cap_th = th;
-        if let Ok(sz) = DwmQueryThumbnailSourceSize(th) {
-            let ins = st.a.inset;
-            if sz.cx > 2 * ins && sz.cy > 2 * ins {
-                st.a.src = RECT { left: ins, top: if st.a.maxed { ins } else { 0 }, right: sz.cx - ins, bottom: sz.cy - ins };
+        // issue #352: maximizada, o tamanho da miniatura já vem sem a borda, mas o recorte conta a partir da janela com ela.
+        // Tirar a borda de novo deixava a foto menor, esticada até a área de trabalho, e no fim do gênio o conteúdo pulava
+        // até 18 px. O recorte do window_area já é o certo para ela
+        if let (false, Ok(sz)) = (st.a.maxed, DwmQueryThumbnailSourceSize(th)) {
+            if let Some(r) = fonte_da_miniatura(sz) {
+                st.a.src = r;
             }
         }
         // Proton VPN (10/12): já minimizada, a borda invisível é um palpite (7 px). Janelas sem ela (WinUI 3 com barra
@@ -747,12 +893,19 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
         // a miniatura crua nunca aparece: de uma janela já minimizada ela vem com margem transparente e sem o canto do
         // tema (o canto ficava quadrado no começo do gênio, gravado em 10/12). Quem cobre o começo é a foto já tratada
         // (mostra_foto, logo abaixo)
-        let cloak: i32 = 1;
+        // Exceção (issue #414): com a animação do Windows desligada (o gênio desliga), o Windows não pergunta
+        // HSHELL_GETMINRECT; o gênio começa pelo EVENT_SYSTEM_MINIMIZESTART, com a janela já saindo da tela. A foto leva
+        // 30-60 ms e nesse meio-tempo não havia nada no lugar (a janela "piscava", 2-3 quadros gravados a 60 Hz). Já
+        // minimizada, a miniatura crua fica à mostra até a foto cobrir (1-2 quadros, com o canto abaixo), em vez de sumir
+        let cloak: i32 = if show && IsIconic(h).as_bool() { 0 } else { 1 };
         let _ = DwmSetWindowAttribute(cap, DWMWA_CLOAK, &cloak as *const _ as *const _, 4);
         // cantos arredondados também na foto (sem isto os cantos "ficavam pontudos" no começo do gênio: issue #28)
         let corner: u32 = if st.a.maxed && !crate::ampliar::canto_na_maximizada() { 1 } else { 2 };
         let _ = DwmSetWindowAttribute(cap, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const _, 4);
-        let _ = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left, st.a.win.top, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // com `medir` a miniatura inteira inclui a borda invisível: a janela de captura vai para a esquerda/cima dessa
+        // borda (o palpite `antes`), para a miniatura à mostra bater com a janela de verdade (o PrintWindow não muda)
+        let (dx, dy) = (antes.left - st.a.src.left, antes.top - st.a.src.top);
+        let _ = SetWindowPos(cap, HWND_TOPMOST, st.a.win.left - dx, st.a.win.top - dy, w_, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let tp = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcSource: st.a.src,
@@ -820,6 +973,7 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
                 st.a.src = antes;
             }
         }
+        compoe_barra(h, &mut px, w_, hh, st.a.win);
         // opaca, com os cantos arredondados das janelas do Windows 11 (maximizada não tem)
         let mut dpi = GetDpiForWindow(h);
         if dpi == 0 {
@@ -842,7 +996,23 @@ fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
             }
         }
         px.iter_mut().for_each(|c_| *c_ |= 0xFF00_0000);
-        let (mut px, w_, hh) = apara_borda_preta(px, w_, hh, r);
+        // maximizada não tem margem: as linhas escuras de cima são conteúdo (o Chrome maximizado tem ~7 px escuros
+        // acima das abas). Aparadas, a foto subia esses pixels e a janela de verdade "descia" no fim do gênio
+        let (px, w_, hh) = if st.a.maxed { (px, w_, hh) } else { apara_borda_preta(px, w_, hh, r) };
+        if !show {
+            hide_cap();
+        }
+        Some((px, w_, hh, r))
+    }
+}
+fn snap(h: HWND, show: bool) -> Option<(Vec<u32>, i32, i32)> {
+    let (mut px, w_, hh, mut r) = capture_raw(h, show)?;
+    let st = s();
+    unsafe {
+        let mut dpi = GetDpiForWindow(h);
+        if dpi == 0 {
+            dpi = 96;
+        }
         // Discord (Mahdi, Ren, Giloca): os apps do WacOS no Tahoe/Golden Gate têm canto contínuo de 26 pt (16 no Golden
         // Gate e no Notas), transparente fora da curva; com o recorte de 8 px do Windows a foto ficava com os cantos
         // quadrados (e escuros) ao minimizar, fechar e restaurar. Nesses, o recorte segue o mesmo squircle
@@ -937,6 +1107,9 @@ fn comp_start(h: HWND) -> bool {
         return false;
     };
     let t_snap = anim::now() - t0;
+    if !st.a.restore {
+        esconde_anexos(h); // a foto já tem a faixa; a de verdade some antes de o compositor entrar
+    }
     // faixas de ~6 px de janela no nível 0 (em trapézio a borda é uma linha quebrada sem degraus); cada nível menor só
     // aparece com a janela já estreita e baixa no funil, com menos faixas
     // Efeito escala: a janela não se deforma, então uma faixa por nível basta (eram centenas de visuais animados para
@@ -1004,7 +1177,7 @@ fn comp_start(h: HWND) -> bool {
         let _ = SetWindowPos(cm.wnd, HWND_TOPMOST, ovr.left, ovr.top, ovr.right - ovr.left, ovr.bottom - ovr.top, SWP_NOACTIVATE);
     }
     let d = st.a.dur;
-    const K: usize = 20; // pontos por curva (Hermite entre eles)
+    const K: usize = 28; // pontos por curva (Hermite entre eles: curva S profunda sem quebras)
     let mut total = 0;
     let restore = st.a.restore;
     let ovr = st.ov_rect;
@@ -1035,7 +1208,7 @@ fn comp_start(h: HWND) -> bool {
                 let (mut fades, mut fades2, mut low) = (false, false, false);
                 for k in 0..K {
                     let t = k as f32 / (K - 1) as f32;
-                    let pp = if restore { 1.0 - anim::ease(t) } else { anim::ease(t) };
+                    let pp = progresso(ritmo(t, escala, s().a.dur), restore, s().a.inicio);
                     let (mut l0, mut r0, ya, _) = strip_at(pp, v0, v0);
                     let (mut l1, mut r1, yb, _) = strip_at(pp, v1, v1);
                     l0 -= ovr.left as f32;
@@ -1132,7 +1305,7 @@ fn comp_start(h: HWND) -> bool {
         let op: Vec<f32> = (0..K)
             .map(|k| {
                 let t = k as f32 / (K - 1) as f32;
-                let pp = if restore { 1.0 - anim::ease(t) } else { anim::ease(t) };
+                let pp = progresso(ritmo(t, escala, s().a.dur), restore, s().a.inicio);
                 fade_of(pp)
             })
             .collect();
@@ -1284,6 +1457,27 @@ unsafe extern "system" fn comp_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> L
     DefWindowProcW(h, m, w_, l)
 }
 // ---------------------------------------------------------------- motor antigo: uma faixa de cada vez, quadro a quadro
+/// o tempo da animação (0..1) virado em progresso: com as "Animações líquidas" uma mola do rust-glass sem quique
+/// (criticamente amortecida, período = a duração), senão a curva de sempre
+fn ritmo(t: f32, escala: bool, dur: f32) -> f32 {
+    if comum::liquido::em_tudo() && !anim::reduce_motion() {
+        let d = dur.max(0.05);
+        return (anim::spring(t.clamp(0.0, 1.0) * d, d, 1.0) / anim::spring(d, d, 1.0)).min(1.0);
+    }
+    if escala {
+        anim::ease(t)
+    } else {
+        t
+    }
+}
+/// 0 = janela na tela, 1 = no Dock, saindo de `inicio`
+fn progresso(u: f32, restore: bool, inicio: f32) -> f32 {
+    if restore {
+        inicio * (1.0 - u)
+    } else {
+        inicio + (1.0 - inicio) * u
+    }
+}
 fn frame() {
     let st = s();
     if st.a.settle_at > 0.0 {
@@ -1293,7 +1487,7 @@ fn frame() {
         return;
     }
     let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).min(1.0);
-    let p = if st.a.restore { 1.0 - anim::ease(t) } else { anim::ease(t) }; // 0 = janela na tela, 1 = no Dock
+    let p = progresso(ritmo(t, st.a.escala, st.a.dur), st.a.restore, st.a.inicio); // 0 = janela na tela, 1 = no Dock
     if st.a.restore && t >= 0.4 {
         real_back(); // volta cedo, escondida: tem tempo de redesenhar
     }
@@ -1371,18 +1565,19 @@ fn window_area(h: HWND) -> Option<(RECT, RECT)> {
         let border = if maxed { 0 } else { muldiv(7, dpi, 96) }; // a borda invisível das janelas normais
         let mut vis = if maxed { mi.rcWork } else { RECT { left: full.left + border, top: full.top, right: full.right - border, bottom: full.bottom - border } };
         // a miniatura tem o tamanho da janela inteira: a fonte é a parte visível dela
-        let m8 = muldiv(8, dpi, 96);
+        // a borda de verdade da maximizada: os 8 pt fixos davam 10 px em 125%, e o Windows usa 9
+        let m8 = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         let fw = if maxed { mi.rcWork.right - mi.rcWork.left + 2 * m8 } else { full.right - full.left };
         let fh = if maxed { mi.rcWork.bottom - mi.rcWork.top + 2 * m8 } else { full.bottom - full.top };
         let mut inset = if maxed { m8 } else { border };
         let mut src = RECT { left: inset, top: if maxed { inset } else { 0 }, right: fw - inset, bottom: fh - inset };
-        // ainda na tela (pergunta do Windows antes de minimizar): o lugar de verdade manda
+        // ainda na tela (pergunta do Windows ou aviso pré-minimizar da DLL): o lugar de verdade manda
         let mut wr = RECT::default();
         let mut fb = RECT::default();
+        let on_screen = GetWindowRect(h, &mut wr).is_ok() && wr.left > -30000 && wr.top > -30000;
         if !maxed
-            && !IsIconic(h).as_bool()
+            && on_screen
             && IsWindowVisible(h).as_bool()
-            && GetWindowRect(h, &mut wr).is_ok()
             && DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fb as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_ok()
             && fb.right > fb.left
             && fb.bottom > fb.top
@@ -1410,6 +1605,20 @@ fn window_area(h: HWND) -> Option<(RECT, RECT)> {
         st.a.maxed = maxed;
         (vis.right > vis.left && vis.bottom > vis.top).then_some((vis, src))
     }
+}
+/// a parte visível dentro da miniatura de tamanho `sz` (tira a borda invisível `inset`). Maximizada: no Windows 11
+/// (build 26300; Edge e uma janela Win32 medidos) o DwmQueryThumbnailSourceSize dá só a área visível (1920x1047), mas a
+/// origem da fonte continua no canto da janela inteira (com a borda). `sz - inset` cortava conteúdo à direita e embaixo e
+/// a foto saía esticada (pulava na troca janela -> foto -> funil, issue #414). Começo na borda e o tamanho visível vale
+/// nos dois casos (com ou sem a borda no tamanho informado)
+fn fonte_da_miniatura(sz: SIZE) -> Option<RECT> {
+    let st = s();
+    let ins = st.a.inset;
+    if st.a.maxed {
+        let (vw, vh) = (st.a.win.right - st.a.win.left, st.a.win.bottom - st.a.win.top);
+        return (vw > 0 && vh > 0).then(|| RECT { left: ins, top: ins, right: ins + vw, bottom: ins + vh });
+    }
+    (sz.cx > 2 * ins && sz.cy > 2 * ins).then(|| RECT { left: ins, top: 0, right: sz.cx - ins, bottom: sz.cy - ins })
 }
 fn thumb_props(src: RECT, dst: RECT) -> DWM_THUMBNAIL_PROPERTIES {
     DWM_THUMBNAIL_PROPERTIES {
@@ -1479,13 +1688,22 @@ unsafe extern "system" fn esconde_anexo(w_: HWND, l: LPARAM) -> BOOL {
     }
     TRUE
 }
+fn esconde_anexos(h: HWND) {
+    unsafe {
+        let _ = EnumWindows(Some(esconde_anexo), LPARAM(h.0 as isize));
+    }
+}
 fn start(h: HWND, slot: RECT, restore: bool) {
     let st = s();
-    if !restore {
-        unsafe {
-            let _ = EnumWindows(Some(esconde_anexo), LPARAM(h.0 as isize));
-        }
-    }
+    // a faixa só some depois da foto (comp_start): escondida antes, a foto saía sem ela e o gênio mostrava a
+    // barra de título do próprio app (iCloud, 14/12/2026). No motor antigo ela some logo abaixo, antes das faixas
+    // "Animações líquidas": minimizar e voltar no meio da outra sai de onde ela estava (interrompível)
+    let volta = if st.running && st.a.target == h && st.a.restore != restore && comum::liquido::em_tudo() {
+        let t = (((anim::now() - st.a.t0) / 1000.0) as f32 / st.a.dur.max(0.05)).min(1.0);
+        Some(progresso(ritmo(t, st.a.escala, st.a.dur), st.a.restore, st.a.inicio))
+    } else {
+        None
+    };
     if st.running {
         // uma de cada vez
         if c().active {
@@ -1496,6 +1714,9 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     }
     let area = window_area(h);
     let Some((vis, src)) = area.filter(|_| slot.right > slot.left) else {
+        if !restore {
+            esconde_anexos(h);
+        }
         if restore {
             shell::restaurar(h);
             unsafe {
@@ -1513,10 +1734,22 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         st.ov_rect = RECT { left: o.left.min(ms.left), top: o.top.min(ms.top), right: o.right.max(ms.right), bottom: o.bottom.max(ms.bottom) };
     }
     let (inset, maxed) = (st.a.inset, st.a.maxed); // calculados pelo window_area
+    if !restore {
+        st.last_min_at = anim::now();
+        st.last_min_hwnd = h;
+    }
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
-    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), ..Default::default() };
-    if shell::setting("genio_motor", "composicao") == "composicao" && comp_start(h) {
+    GENIO_ALVO.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    st.a = Anim { target: h, win: vis, slot, src, restore, inset, maxed, escala, dur: DURATION * anim::velocidade(), n: ((vis.bottom - vis.top) / 5).clamp(24, MAX_STRIPS), inicio: volta.unwrap_or(if restore { 1.0 } else { 0.0 }), ..Default::default() };
+    let motor = shell::setting("genio_motor", "composicao");
+    if !escala && motor == "gpu" && comp_init(shell::inst()) && crate::genio_gpu::start(shell::inst(), h, st.ov_rect, restore) {
         return;
+    }
+    if (motor == "composicao" || motor == "gpu") && comp_start(h) {
+        return;
+    }
+    if !restore {
+        esconde_anexos(h);
     }
     let o = st.ov_rect;
     unsafe {
@@ -1536,10 +1769,9 @@ fn start(h: HWND, slot: RECT, restore: bool) {
         }
         if let Some(&t0) = st.a.strips.first().filter(|t| **t != 0) {
             // o tamanho de verdade da miniatura manda no recorte
-            if let Ok(sz) = DwmQueryThumbnailSourceSize(t0) {
-                let ins = st.a.inset;
-                if sz.cx > 2 * ins && sz.cy > 2 * ins {
-                    st.a.src = RECT { left: ins, top: if st.a.maxed { ins } else { 0 }, right: sz.cx - ins, bottom: sz.cy - ins };
+            if let (false, Ok(sz)) = (st.a.maxed, DwmQueryThumbnailSourceSize(t0)) {
+                if let Some(r) = fonte_da_miniatura(sz) {
+                    st.a.src = r;
                 }
             }
         }
@@ -1558,20 +1790,64 @@ fn start(h: HWND, slot: RECT, restore: bool) {
 }
 fn wanted(h: HWND) -> bool {
     unsafe {
-        if h.0.is_null() || apps::is_shell_window(h) || GetAncestor(h, GA_ROOT) != h || crate::janelas::fora_de_tudo(h) {
+        if h.0.is_null() || apps::is_shell_window(h) || GetAncestor(h, GA_ROOT) != h || crate::janelas::fora_de_tudo(h) || crate::shell::native_for(h, "native_animation_apps") {
             return false;
         }
         let st = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
         // janelas de moldura própria (Chromium maximizado, ChatGPT, Spotify...) vêm sem WS_CAPTION: o gênio as recusava e
         // elas sumiam sem animação. Quem tem o botão de minimizar também vale (como no #494 da edição C++)
-        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0
+        !ex.contains(WS_EX_TOOLWINDOW) && st.0 & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0 && !jogo_sem_animacao(h)
     }
+}
+/// jogo (pela classe da janela ou pelo programa): com "Animar jogos ao minimizar" desligado (o padrão), o jogo
+/// minimiza e volta na hora, sem o gênio/escala; no Alt+Tab de um jogo em tela cheia não se espera a animação acabar
+fn jogo_sem_animacao(h: HWND) -> bool {
+    if shell::setting("genio_jogos", "0") == "1" {
+        return false;
+    }
+    if crate::jogos::classe_de_jogo(&shell::class_name(h)) {
+        return true;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let path = apps::exe_of_pid(pid);
+    !path.is_empty() && crate::jogos::programa_de_jogo(&path)
 }
 fn paused() -> bool {
     (s().pause_until.wrapping_sub(unsafe { GetTickCount() }) as i32) > 0
 }
-unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+/// gesto de 3 dedos para baixo / Win+M: várias janelas diferentes minimizando em rajada (<180 ms) — pausa o gênio para
+/// não travar nem atropelar as animações
+fn burst_minimize(h: HWND) -> bool {
+    let st = s();
+    let now = anim::now();
+    let rapid = h != st.last_min_hwnd
+        && ((st.running && !st.a.restore && st.a.target != h && now - st.a.t0 < 250.0)
+            || (st.last_min_at > 0.0 && now - st.last_min_at < 180.0));
+    if rapid {
+        if st.running {
+            if c().active {
+                finish_comp();
+            } else {
+                finish();
+            }
+        }
+        pause(900);
+        log!("gênio: várias janelas minimizando juntas; pausado");
+        return true;
+    }
+    false
+}
+unsafe extern "system" fn on_minimize(hk: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, a: i32, b: u32, c_: u32) {
+    if obj != OBJID_WINDOW.0 || ev != EVENT_SYSTEM_MINIMIZESTART {
+        return;
+    }
+    on_minimize_(hk, ev, h, obj, a, b, c_);
+    // a capa (se apareceu) sai: no quadro seguinte ao gênio, ou já, se esta minimização não tem gênio
+    capa_esconde(s().running && s().a.target == h);
+}
+unsafe fn on_minimize_(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj != OBJID_WINDOW.0 || ev != EVENT_SYSTEM_MINIMIZESTART || !wanted(h) {
         return;
     }
@@ -1579,10 +1855,12 @@ unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
     }
-    let st = s();
-    if st.running && st.a.target == h {
-        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - st.a.t0);
+    if busy(h) {
+        log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
+    }
+    if burst_minimize(h) {
+        return;
     }
     let slot = if oculta { dock::app_icon_target(h) } else { dock::minimize_target(h) };
     if slot.right > slot.left {
@@ -1607,6 +1885,194 @@ static COMP_INICIADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Reduzir movimento: sem o gênio (a janela minimiza e volta como no Windows, sem deformar e deslizar até o Dock)
 fn ligado() -> bool {
     LIGADO.load(std::sync::atomic::Ordering::Relaxed) && !anim::reduce_motion()
+}
+// ---------------------------------------------------------------------------
+// capa: a janela da frente já pronta para cobrir o próprio lugar no instante em que minimiza.
+// Sem a WacOSWindow.dll (Ajustes > janelas do Mac desligado), o Shell só sabe da minimização pelo
+// EVENT_SYSTEM_MINIMIZESTART, com a janela já saindo da tela; até a miniatura do gênio entrar (6-9 ms de preparo, mais
+// a fila da thread da interface) a tela mostrava o que estava atrás por 1 a 4 quadros (gravado a 60 Hz: a janela
+// "piscava" e só depois o gênio começava). Aqui, numa thread só para isso, a miniatura do DWM da janela da frente já
+// fica registrada numa janela escondida, com o lugar dela sempre atualizado; ao minimizar basta mostrá-la (uma
+// chamada), e a interface a esconde quando o gênio já está na tela (ou na hora, se não houver gênio)
+const WM_CAPA_ESCONDE: u32 = WM_APP + 1;
+const WM_CAPA_ESCONDE_DEPOIS: u32 = WM_APP + 2;
+const T_CAPA: usize = 1;
+static CAPA_WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// a janela que o gênio está animando (começou pela pergunta do Windows ou pelo aviso da DLL): a capa não entra
+static GENIO_ALVO: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[derive(Default)]
+struct Capa {
+    wnd: HWND,
+    fg: HWND,
+    th: isize,
+    rect: RECT,
+    loc: HWINEVENTHOOK,
+}
+thread_local! {
+    static CAPA: std::cell::RefCell<Capa> = std::cell::RefCell::new(Capa::default());
+}
+fn capa_elegivel(h: HWND) -> bool {
+    unsafe {
+        if h.0.is_null() || GetAncestor(h, GA_ROOT) != h || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let st = GetWindowLongW(h, GWL_STYLE) as u32;
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        ex & WS_EX_TOOLWINDOW.0 == 0 && st & (WS_CAPTION.0 | WS_MINIMIZEBOX.0) != 0
+    }
+}
+/// o lugar da janela na tela (só enquanto ela está na tela de verdade)
+fn capa_lugar(c: &mut Capa) {
+    let mut r = RECT::default();
+    unsafe {
+        if !IsIconic(c.fg).as_bool() && GetWindowRect(c.fg, &mut r).is_ok() && r.left > -30000 && r.top > -30000 && r.right > r.left && r.bottom > r.top {
+            c.rect = r;
+        }
+    }
+}
+fn capa_esconde_ja(c: &mut Capa) {
+    unsafe {
+        let _ = KillTimer(c.wnd, T_CAPA);
+        let _ = ShowWindow(c.wnd, SW_HIDE);
+        if c.th != 0 {
+            let tp = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE, fVisible: false.into(), ..Default::default() };
+            let _ = DwmUpdateThumbnailProperties(c.th, &tp);
+        }
+    }
+}
+/// outra janela na frente: a miniatura passa a ser dela, e o lugar dela é acompanhado (só os avisos do programa dela)
+fn capa_frente(h: HWND) {
+    CAPA.with(|c| {
+        let c = &mut *c.borrow_mut();
+        if h == c.fg {
+            return;
+        }
+        unsafe {
+            if c.th != 0 {
+                capa_esconde_ja(c);
+                let _ = DwmUnregisterThumbnail(c.th);
+                c.th = 0;
+            }
+            if !c.loc.is_invalid() {
+                let _ = UnhookWinEvent(c.loc);
+                c.loc = HWINEVENTHOOK::default();
+            }
+            c.fg = HWND::default();
+            c.rect = RECT::default();
+            if !capa_elegivel(h) {
+                return;
+            }
+            let Ok(th) = DwmRegisterThumbnail(c.wnd, h) else { return };
+            c.th = th;
+            c.fg = h;
+            capa_lugar(c);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            c.loc = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(capa_evento), pid, 0, WINEVENT_OUTOFCONTEXT);
+        }
+    });
+}
+fn capa_mostra(h: HWND) {
+    CAPA.with(|c| {
+        let c = &mut *c.borrow_mut();
+        if h != c.fg || c.th == 0 || c.rect.right <= c.rect.left || !ligado() || GENIO_ALVO.load(std::sync::atomic::Ordering::Relaxed) == h.0 as isize {
+            return;
+        }
+        unsafe {
+            // só a parte dentro do monitor dela (a maximizada passa uns pixels para o monitor vizinho)
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromRect(&c.rect, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let m = mi.rcMonitor;
+            let r = c.rect;
+            let v = RECT { left: r.left.max(m.left), top: r.top.max(m.top), right: r.right.min(m.right), bottom: r.bottom.min(m.bottom) };
+            if v.right <= v.left || v.bottom <= v.top {
+                return;
+            }
+            let tp = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcSource: RECT { left: v.left - r.left, top: v.top - r.top, right: v.right - r.left, bottom: v.bottom - r.top },
+                rcDestination: RECT { left: 0, top: 0, right: v.right - v.left, bottom: v.bottom - v.top },
+                fVisible: true.into(),
+                opacity: 255,
+                fSourceClientAreaOnly: false.into(),
+                ..Default::default()
+            };
+            let _ = DwmUpdateThumbnailProperties(c.th, &tp);
+            let _ = SetWindowPos(c.wnd, HWND_TOPMOST, v.left, v.top, v.right - v.left, v.bottom - v.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // rede de segurança: se a interface não avisar, some sozinha
+            SetTimer(c.wnd, T_CAPA, 300, None);
+        }
+    });
+}
+unsafe extern "system" fn capa_evento(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+    if obj != OBJID_WINDOW.0 {
+        return;
+    }
+    match ev {
+        EVENT_SYSTEM_FOREGROUND => capa_frente(h),
+        EVENT_SYSTEM_MINIMIZESTART => capa_mostra(h),
+        EVENT_OBJECT_LOCATIONCHANGE => CAPA.with(|c| {
+            let c = &mut *c.borrow_mut();
+            if h == c.fg {
+                capa_lugar(c);
+            }
+        }),
+        _ => {}
+    }
+}
+unsafe extern "system" fn capa_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_CAPA_ESCONDE | WM_CAPA_ESCONDE_DEPOIS | WM_TIMER => {
+            if m == WM_CAPA_ESCONDE_DEPOIS {
+                let _ = DwmFlush(); // o gênio já foi entregue ao DWM: some no quadro seguinte, sem buraco entre os dois
+            }
+            CAPA.with(|c| capa_esconde_ja(&mut c.borrow_mut()));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w_, l),
+    }
+}
+fn capa_inicia(hi: HINSTANCE) {
+    if CAPA_WND.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return;
+    }
+    CAPA_WND.store(-1, std::sync::atomic::Ordering::Relaxed);
+    let hi = hi.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let hi = HINSTANCE(hi as *mut _);
+        // o aviso precisa ser atendido antes do próximo quadro do DWM: a thread não pode esperar na fila
+        let _ = comum::windows::Win32::System::Threading::SetThreadPriority(comum::windows::Win32::System::Threading::GetCurrentThread(), comum::windows::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL);
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(capa_proc), hInstance: hi, lpszClassName: w!("ShellGenioCapa"), ..Default::default() });
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT;
+        let Ok(wnd) = CreateWindowExW(ex, w!("ShellGenioCapa"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, hi, None) else {
+            return;
+        };
+        CAPA.with(|c| c.borrow_mut().wnd = wnd);
+        CAPA_WND.store(wnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        let f = WINEVENT_OUTOFCONTEXT | shell::sem_proprio();
+        let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(capa_evento), 0, 0, f);
+        let _ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(capa_evento), 0, 0, f);
+        capa_frente(GetForegroundWindow());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+/// a interface avisa a capa: `depois` = o gênio desta janela já está na tela (some no próximo quadro); senão, some já
+fn capa_esconde(depois: bool) {
+    let w_ = CAPA_WND.load(std::sync::atomic::Ordering::Relaxed);
+    if w_ > 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(w_ as *mut _), if depois { WM_CAPA_ESCONDE_DEPOIS } else { WM_CAPA_ESCONDE }, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 pub fn create(hi: HINSTANCE) -> bool {
     if LIGADO.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1645,13 +2111,19 @@ pub fn create(hi: HINSTANCE) -> bool {
             }
             st.changed_anim = st.prev_anim; // ao sair devolve a do usuário, mesmo que um Shell anterior a tenha deixado desligada
         }
-        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed) && shell::setting("genio_motor", "composicao") == "composicao" {
+        if !COMP_INICIADO.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(shell::setting("genio_motor", "composicao").as_str(), "composicao" | "gpu")
+        {
             comp_init(hi);
             COMP_INICIADO.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if shell::setting("genio_motor", "composicao") == "gpu" {
+            crate::genio_gpu::prewarm_shaders();
         }
         LIGADO.store(true, std::sync::atomic::Ordering::Relaxed);
         st.hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | shell::sem_proprio());
     }
+    capa_inicia(hi);
     log!("gênio: ligado (animação do Windows {})", if st.changed_anim { "desligada nesta sessão" } else { "já estava desligada" });
     true
 }
@@ -1671,6 +2143,7 @@ pub fn stop() {
             finish();
         }
     }
+    crate::genio_gpu::finish();
     if st.changed_anim {
         // devolve a animação do Windows
         let mut ai = ANIMATIONINFO { cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32, iMinAnimate: st.prev_anim as i32 };
@@ -1680,14 +2153,17 @@ pub fn stop() {
         st.changed_anim = false;
     }
 }
+pub fn compositor_running() -> bool {
+    c().active && s().running
+}
 /// rede de segurança (GitHub PR #67, Badalemo): se o fim do gênio (T_END/T_SETTLE) não chegou muito depois da hora,
 /// termina aqui. Chamado pelo Dock a cada quadro; sem isto um timer perdido deixa o Dock animando para sempre.
 /// Porte: o limite usa a duração real (`a.dur`, já com a Velocidade das animações), não a constante
 pub fn vigia() {
-    let (cm, st) = (c(), s());
-    if !cm.active || !st.running {
+    if !compositor_running() {
         return;
     }
+    let st = s();
     let limite = (st.a.dur as f64) * 1000.0 + 20.0 + 320.0 + (FADE_MS * anim::velocidade()) as f64 + 1500.0;
     let passou = anim::now() - st.a.t0;
     if passou > limite {
@@ -1696,7 +2172,7 @@ pub fn vigia() {
     }
 }
 pub fn busy(h: HWND) -> bool {
-    s().running && s().a.target == h
+    (s().running && s().a.target == h) || crate::genio_gpu::busy(h)
 }
 /// Win+D: sem gênio por `ms`
 pub fn pause(ms: u32) {
@@ -1706,12 +2182,17 @@ pub fn pause(ms: u32) {
 /// no Dock. false: não é uma janela nossa de animar
 pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
     let st = s();
-    if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || unsafe { IsIconic(h).as_bool() } || paused() {
+    let mut wr = RECT::default();
+    let off_screen = unsafe { IsIconic(h).as_bool() && (GetWindowRect(h, &mut wr).is_err() || wr.left <= -30000 || wr.top <= -30000) };
+    if st.ov.0.is_null() || !ligado() || !wanted(h) || revelar::owns(h) || off_screen || paused() {
         return false;
     }
-    if st.running && st.a.target == h {
-        *out = st.a.slot;
+    if busy(h) {
+        *out = s().a.slot;
         return true;
+    }
+    if burst_minimize(h) {
+        return false;
     }
     // oculta pelo clique no ícone do Dock: entra no ícone do app pelo gênio (issue #29); só a da frente
     let oculta = apps::is_hidden(h);
@@ -1730,6 +2211,10 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
 }
 /// 0 parado, 1 minimizando, 2 restaurando
 pub fn phase(h: HWND) -> i32 {
+    let gp = crate::genio_gpu::phase(h);
+    if gp != 0 {
+        return gp;
+    }
     let st = s();
     if st.running && st.a.target == h {
         if st.a.restore {
@@ -1743,9 +2228,20 @@ pub fn phase(h: HWND) -> i32 {
 }
 /// clique na miniatura do Dock: a janela sai do lugar dela (tela) e volta pelo funil
 pub fn restore(h: HWND, from_slot: RECT) -> bool {
-    if s().ov.0.is_null() || !ligado() {
+    if s().ov.0.is_null() || !ligado() || jogo_sem_animacao(h) {
         return false;
     }
     start(h, from_slot, true);
     true
+}
+/// restaura `h` pelo gênio saindo da miniatura ou do ícone correspondente no Dock (Alt+Tab, menu do Dock, barra de menus, Exposé)
+pub fn restore_auto(h: HWND) -> bool {
+    if s().ov.0.is_null() || !ligado() || !wanted(h) || paused() {
+        return false;
+    }
+    let from = dock::restore_origin(h);
+    if from.right > from.left {
+        return restore(h, from);
+    }
+    false
 }

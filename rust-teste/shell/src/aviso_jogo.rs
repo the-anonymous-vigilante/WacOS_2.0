@@ -152,10 +152,13 @@ pub fn mostrar(jogo: HWND) {
                     rt.DrawRoundedRectangle(&rr(rf(r.left + 0.25, r.top + 0.25, r.right - 0.25, r.bottom - 0.25), raio - 0.25, raio - 0.25), &b, 0.5, None);
                     // o controle (Segoe Fluent Icons E7FC) num círculo azul, como o ícone do Game Mode
                     let (cx, cy) = (r.left + 10.0 + 15.0, (r.top + r.bottom) / 2.0);
-                    b.SetColor(&col(0.0, 0.48, 1.0, 1.0));
+                    b.SetColor(&crate::ui::destaque_ou(col(0.0, 0.48, 1.0, 1.0)));
                     rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 15.0, radiusY: 15.0 }, &b);
                     b.SetColor(&col(1.0, 1.0, 1.0, 1.0));
-                    rt.DrawText(&w("\u{E7FC}"), &tfi, &rf(cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    // o controle de jogo (gamecontroller) do macOS; a Segoe só sem a fonte nem o desenho
+                    if !comum::simbolo::texto_icone(&rt.cast().unwrap(), "\u{E7FC}", &tfi, rf(cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0), &b.cast().unwrap()) {
+                        rt.DrawText(&w("\u{E7FC}"), &tfi, &rf(cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
                     let tx = r.left + ICONE;
                     b.SetColor(&if escuro { col(1.0, 1.0, 1.0, 0.95) } else { col(0.0, 0.0, 0.0, 0.88) });
                     rt.DrawText(&w(&titulo), &tf1, &rf(tx, r.top + 8.0, r.right, r.top + 26.0), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);

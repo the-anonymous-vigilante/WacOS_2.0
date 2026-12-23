@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -53,6 +53,8 @@ const WM_MS_SHN: u32 = WM_APP + 92;
 const WM_MS_ENDEDIT: u32 = WM_APP + 93;
 const WM_MS_REBUILD: u32 = WM_APP + 94;
 const WM_MS_WALLNOW: u32 = WM_APP + 95;
+const WM_MS_WORKSPACE: u32 = WM_APP + 96;
+const WM_MS_DIN: u32 = WM_APP + 97; // papel dinâmico (papel_din.rs) entrou, saiu ou trocou o quadro parado
 const EXPLORER_EXIT: u32 = WM_USER + 436; // "Sair do Explorador" (Shell_TrayWnd)
 const MARGIN_R: f32 = 10.0;
 const MARGIN_T: f32 = 8.0;
@@ -71,6 +73,11 @@ struct Mon {
     h: HWND,
     r: RECT,
     primary: bool,
+    wall_id: String,
+    wall_px: Option<Arc<Vec<u32>>>,
+    frame_generation: usize,
+    paused_reveal: bool,
+    reveal: Option<WallReveal>,
     wall_dc: HDC,
     buf_dc: HDC,
     wall: HBITMAP,
@@ -152,6 +159,7 @@ struct S {
     edit_ending: bool,
     shn_id: u32,
     watch_stop: HANDLE,
+    ws_watch_stop: HANDLE,
     blocked: Vec<RECT>,
     /// os retângulos dos widgets da última arrumação (issue #504)
     widgets_vistos: Vec<RECT>,
@@ -164,7 +172,10 @@ struct S {
     shown: Vec<HWND>,
     frente_antes: isize, // a janela que estava na frente quando a mesa apareceu (issue #297)
     last_state: i32,
+    workspace: Option<[u8; 16]>,
+    workspace_changed: Option<std::time::Instant>,
     last_wall: String,
+    wall_cache: Vec<CachedWall>,
     last_wall_check: u32,
     last_ghost_check: u32,
     last_start: u32,
@@ -227,6 +238,7 @@ fn s() -> &'static mut S {
         edit_ending: false,
         shn_id: 0,
         watch_stop: HANDLE::default(),
+        ws_watch_stop: HANDLE::default(),
         blocked: Vec::new(),
         widgets_vistos: Vec::new(),
         live: false,
@@ -237,7 +249,10 @@ fn s() -> &'static mut S {
         shown: Vec::new(),
         frente_antes: 0,
         last_state: -1,
+        workspace: None,
+        workspace_changed: None,
         last_wall: String::new(),
+        wall_cache: Vec::new(),
         last_wall_check: 0,
         last_ghost_check: 0,
         last_start: 0,
@@ -538,6 +553,24 @@ fn bump_pulse() {
 unsafe extern "system" fn pulse_timer(_: HWND, _: u32, _: usize, _: u32) {
     bump_pulse();
 }
+/// arrastando um arquivo (SHDoDragDrop/DoDragDrop): o laço do arraste é do Windows e segura a thread da interface
+/// enquanto o botão está apertado. Sem avisar o vigia, um arraste demorado (mais de 15 s com o botão apertado)
+/// parecia um Shell travado e o vigia derrubava o Shell no meio do arraste
+pub fn arrastando(on: bool) {
+    static EV: AtomicIsize = AtomicIsize::new(0);
+    unsafe {
+        if EV.load(Ordering::Relaxed) == 0 {
+            let n = wz(&format!("SequoiaShellArraste-{}", GetCurrentProcessId()));
+            if let Ok(h) = CreateEventW(None, true, false, pc(&n)) {
+                EV.store(h.0 as isize, Ordering::Relaxed);
+            }
+        }
+        let h = HANDLE(EV.load(Ordering::Relaxed) as _);
+        if !h.is_invalid() {
+            let _ = if on { SetEvent(h) } else { ResetEvent(h) };
+        }
+    }
+}
 fn start_watchdog() {
     let st = s();
     unsafe {
@@ -598,6 +631,14 @@ fn read_wall() -> Wall {
             }
         }
     }
+    // papel dinâmico escolhido (papel_din.rs): a mesa mostra o quadro parado dele, sempre preenchendo a tela como o
+    // vídeo (vale também para o Mission Control, a troca de mesas e o fundo do vidro)
+    if let Some(p) = crate::papel_din::parado() {
+        w.path = p;
+        w.style = 10;
+        w.tile = false;
+        return w;
+    }
     if w.path.is_empty() || !std::path::Path::new(&w.path).exists() {
         let t = menubar::known_folder(&FOLDERID_RoamingAppData) + "\\Microsoft\\Windows\\Themes\\TranscodedWallpaper";
         if !w.path.is_empty() && std::path::Path::new(&t).exists() {
@@ -622,7 +663,7 @@ fn papel_monitores() -> Vec<(String, RECT, String)> {
 }
 /// o papel do monitor com este retângulo: o do arquivo (pelo nome do monitor, senão pelo retângulo) ou o geral
 fn wall_for(r: &RECT, base: &Wall, lista: &[(String, RECT, String)]) -> Wall {
-    if lista.is_empty() {
+    if lista.is_empty() || crate::papel_din::parado().is_some() {
         return base.clone();
     }
     let device = unsafe {
@@ -640,8 +681,24 @@ fn wall_for(r: &RECT, base: &Wall, lista: &[(String, RECT, String)]) -> Wall {
 fn papel_monitores_key() -> String {
     std::fs::metadata(comum::data_path("papel-monitores.txt")).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default()
 }
+/// o "caminho" do papel do System 1 (não é arquivo): o xadrez de 1 pixel no lugar do papel de parede do Windows
+const PONTILHADO_S1: &str = "*system1-pontilhado*";
+/// System 1: o cinza de 50 % da mesa do Mac de 1984, pixels pretos e brancos alternados (BGRA)
+pub fn pontilhado_s1(ww: i32, hh: i32) -> Vec<u32> {
+    let (ww, hh) = (ww.max(0) as usize, hh.max(0) as usize);
+    let mut px = vec![0xFFFF_FFFFu32; ww * hh];
+    for y in 0..hh {
+        for x in ((y & 1)..ww).step_by(2) {
+            px[y * ww + x] = 0xFF00_0000;
+        }
+    }
+    px
+}
 /// o papel de parede montado na tela W × H (BGRA), no estilo do Windows (preencher, ajustar, esticar, centralizar, lado a lado)
 fn build_wall_px(ww: i32, hh: i32, wl: &Wall) -> Vec<u32> {
+    if wl.path == PONTILHADO_S1 {
+        return pontilhado_s1(ww, hh);
+    }
     let mut px = vec![wl.bg; (ww * hh) as usize];
     if wl.path.is_empty() {
         return px;
@@ -713,41 +770,889 @@ fn build_wall_px(ww: i32, hh: i32, wl: &Wall) -> Vec<u32> {
     }
     px
 }
-fn build_wall(ww: i32, hh: i32, wl: &Wall, dc: HDC) -> HBITMAP {
+const WALL_CACHE_MAX_ENTRIES: usize = 6;
+const WALL_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const TRANSIENT_WALL_KEY_BIT: usize = 1usize << (usize::BITS - 1);
+
+struct CachedWall {
+    key: String,
+    w: i32,
+    h: i32,
+    px: Arc<Vec<u32>>,
+}
+
+fn wall_cache_get_or_insert_with_limits<F>(
+    cache: &mut Vec<CachedWall>,
+    key: &str,
+    w: i32,
+    h: i32,
+    max_entries: usize,
+    max_bytes: usize,
+    build: F,
+) -> Arc<Vec<u32>>
+where
+    F: FnOnce() -> Vec<u32>,
+{
+    if let Some(pos) = cache.iter().position(|c| c.key == key && c.w == w && c.h == h) {
+        let hit = cache.remove(pos);
+        let px = Arc::clone(&hit.px);
+        cache.push(hit);
+        return px;
+    }
+    let px = Arc::new(build());
+    if max_entries > 0 && !key.is_empty() {
+        cache.push(CachedWall { key: key.to_string(), w, h, px: Arc::clone(&px) });
+        let total_bytes = |items: &[CachedWall]| -> usize {
+            items.iter().map(|c| c.px.len().saturating_mul(std::mem::size_of::<u32>())).sum()
+        };
+        while cache.len() > 1 && (cache.len() > max_entries || total_bytes(cache) > max_bytes) {
+            cache.remove(0);
+        }
+    }
+    px
+}
+
+fn wall_cache_get_or_insert<F>(
+    cache: &mut Vec<CachedWall>,
+    key: &str,
+    w: i32,
+    h: i32,
+    build: F,
+) -> Arc<Vec<u32>>
+where
+    F: FnOnce() -> Vec<u32>,
+{
+    wall_cache_get_or_insert_with_limits(cache, key, w, h, WALL_CACHE_MAX_ENTRIES, WALL_CACHE_MAX_BYTES, build)
+}
+
+fn build_wall_cached(ww: i32, hh: i32, wl: &Wall, dc: HDC, key: &str, cache: &mut Vec<CachedWall>) -> (HBITMAP, Arc<Vec<u32>>) {
+    let px = wall_cache_get_or_insert(cache, key, ww, hh, || {
+        let mut data = build_wall_px(ww, hh, wl);
+        for c in data.iter_mut() {
+            *c |= 0xFF00_0000;
+        }
+        data
+    });
     unsafe {
-        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -hh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: ww,
+                biHeight: -hh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let mut bits = std::ptr::null_mut();
-        let Ok(hb) = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return HBITMAP::default() };
-        let px = build_wall_px(ww, hh, wl);
-        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
-        hb
+        let Ok(hb) = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return (HBITMAP::default(), px);
+        };
+        if !bits.is_null() && px.len() == (ww.max(0) as usize).saturating_mul(hh.max(0) as usize) {
+            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        }
+        (hb, px)
     }
 }
+
+fn build_wall(ww: i32, hh: i32, wl: &Wall, dc: HDC) -> HBITMAP {
+    let mut dummy = Vec::new();
+    build_wall_cached(ww, hh, wl, dc, "", &mut dummy).0
+}
+
+fn stable_wall_hash(wall_id: &str, w: i32, h: i32) -> usize {
+    let mut h64: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in wall_id.as_bytes() {
+        h64 ^= b as u64;
+        h64 = h64.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in &w.to_le_bytes() {
+        h64 ^= b as u64;
+        h64 = h64.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in &h.to_le_bytes() {
+        h64 ^= b as u64;
+        h64 = h64.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let masked = (h64 as usize) & !TRANSIENT_WALL_KEY_BIT;
+    if masked == 0 { 1 } else { masked }
+}
+
+fn mon_wall_identity(m: &Mon) -> (usize, bool) {
+    if m.reveal.is_none() && !m.wall_id.is_empty() {
+        (stable_wall_hash(&m.wall_id, m.r.right - m.r.left, m.r.bottom - m.r.top), true)
+    } else {
+        let raw = (m.wall.0 as usize).wrapping_add(m.frame_generation.rotate_left(17)) & !TRANSIENT_WALL_KEY_BIT;
+        (TRANSIENT_WALL_KEY_BIT | raw.max(1), false)
+    }
+}
+
+pub fn papel_identity() -> Option<(usize, RECT, bool)> {
+    let p = primary()?;
+    if p.wall.is_invalid() || p.wall_dc.is_invalid() {
+        return None;
+    }
+    let (id, settled) = mon_wall_identity(p);
+    Some((id, p.r, settled))
+}
+
+pub fn is_revealing() -> bool {
+    s().mons.iter().any(|m| m.reveal.is_some())
+}
+
+const REVEAL_TIMER: usize = 0x5741;
+struct WallReveal {
+    target: HBITMAP,
+    target_id: String,
+    target_px: Arc<Vec<u32>>,
+    from_px: Arc<Vec<u32>>,
+    center: (i32, i32),
+    started: std::time::Instant,
+    last_r: f32,
+    last_glass_ms: u32,
+}
+impl Drop for WallReveal {
+    fn drop(&mut self) {
+        if !self.target.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.target);
+            }
+        }
+    }
+}
+
+fn should_defer_workspace_transition(slide_active: bool, mc_blocking_reveal: bool) -> bool {
+    slide_active || mc_blocking_reveal
+}
+
+fn workspace_transition_deferred() -> bool {
+    should_defer_workspace_transition(
+        crate::espaco_slide::is_active(),
+        crate::missioncontrol::is_blocking_reveal(),
+    )
+}
+
+fn observe_workspace() -> bool {
+    if workspace_transition_deferred() {
+        return false;
+    }
+    if let Some(id) = crate::espacos::active_id() {
+        if s().workspace.replace(id).is_some_and(|old| old != id) {
+            s().workspace_changed = Some(std::time::Instant::now());
+            crate::sombras::workspace_changed();
+            widgets::workspace_enter();
+            crate::missioncontrol::on_workspace_changed();
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sync_workspace_change() -> bool {
+    if workspace_transition_deferred() {
+        return false;
+    }
+    if observe_workspace() {
+        if desk_exists() {
+            load_wallpapers();
+        }
+        return true;
+    }
+    false
+}
+
+unsafe fn finish_mon_reveal(m: &mut Mon) -> bool {
+    let Some(mut rev) = m.reveal.take() else {
+        return false;
+    };
+    let _ = KillTimer(m.h, REVEAL_TIMER);
+    // Replace the bitmap as well: glass/menubar caches use its handle as identity.
+    let target = std::mem::take(&mut rev.target);
+    SelectObject(m.wall_dc, target);
+    if !m.wall.is_invalid() {
+        let _ = DeleteObject(m.wall);
+    }
+    m.wall = target;
+    m.wall_id = std::mem::take(&mut rev.target_id);
+    m.wall_px = Some(std::mem::take(&mut rev.target_px));
+    m.paused_reveal = false;
+    m.frame_generation = m.frame_generation.wrapping_add(1);
+    invalidate(m);
+    true
+}
+
+pub fn pause_reveal_for_slide() {
+    let mut primary_finished = false;
+    for m in s().mons.iter_mut() {
+        if unsafe { finish_mon_reveal(m) } && m.primary {
+            primary_finished = true;
+        }
+    }
+    if primary_finished {
+        crate::backdrop::rg::papel_trocou();
+        menubar::apply_theme();
+    }
+}
+
+pub fn resume_after_slide_cancel() {
+    if workspace_transition_deferred() || !desk_exists() {
+        return;
+    }
+    if s().mons.iter().any(|m| m.paused_reveal && m.reveal.is_none()) {
+        s().workspace_changed = Some(std::time::Instant::now());
+        load_wallpapers();
+    }
+}
+
+fn normalize_wall_key(
+    path: &str,
+    style: i32,
+    tile: bool,
+    bg: u32,
+    modified: Option<std::time::SystemTime>,
+) -> String {
+    let norm_path = path.trim().replace('/', "\\").to_lowercase();
+    format!("{norm_path}|{style}|{tile}|{bg}|{modified:?}")
+}
+
+fn read_wall_effective(prefer_desktop_reg: bool) -> Wall {
+    let mut wl = read_wall();
+    if prefer_desktop_reg && WALL_NOW.lock().unwrap().is_empty() && crate::papel_din::parado().is_none() {
+        let desktop_path = s()
+            .workspace
+            .or_else(crate::espacos::active_id)
+            .and_then(|id| crate::espacos::desktop_wallpaper(&id));
+        if let Some(p) = desktop_path {
+            if std::path::Path::new(&p).exists() {
+                wl.path = p;
+            }
+        }
+    }
+    wl
+}
+
+unsafe fn dib_section(hb: HBITMAP, w: i32, h: i32) -> Option<DIBSECTION> {
+    if hb.is_invalid() || w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut ds = DIBSECTION::default();
+    let got = GetObjectW(hb, std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
+    if got < std::mem::size_of::<DIBSECTION>() as i32 {
+        return None;
+    }
+    if ds.dsBm.bmWidth != w
+        || ds.dsBm.bmHeight != h
+        || ds.dsBmih.biHeight.abs() != h
+        || ds.dsBm.bmBitsPixel != 32
+        || ds.dsBm.bmWidthBytes != w * 4
+        || ds.dsBm.bmBits.is_null()
+    {
+        return None;
+    }
+    Some(ds)
+}
+
+unsafe fn dib_pixels_copy(hb: HBITMAP, w: i32, h: i32) -> Option<Vec<u32>> {
+    let _ = GdiFlush();
+    let ds = dib_section(hb, w, h)?;
+    let len = (w as usize).checked_mul(h as usize)?;
+    Some(std::slice::from_raw_parts(ds.dsBm.bmBits as *const u32, len).to_vec())
+}
+
+#[inline]
+fn lerp_bgra_opaque(from: u32, to: u32, t: f32) -> u32 {
+    let f = (t.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let inv = 256 - f;
+    let b = (((from & 0xFF) * inv + (to & 0xFF) * f + 128) >> 8) & 0xFF;
+    let g = ((((from >> 8) & 0xFF) * inv + ((to >> 8) & 0xFF) * f + 128) >> 8) & 0xFF;
+    let r = ((((from >> 16) & 0xFF) * inv + ((to >> 16) & 0xFF) * f + 128) >> 8) & 0xFF;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+fn reveal_center(w: i32, h: i32, seed: u64) -> (i32, i32) {
+    let coord = |v: u32, span: i32| (span as f32 * (0.35 + 0.30 * (v as f32 / u32::MAX as f32))) as i32;
+    (coord(seed as u32, w), coord((seed >> 32) as u32, h))
+}
+
+fn reveal_radius_f32(w: i32, h: i32, x: i32, y: i32, progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    let e = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+    let reach = (x.max(w - x) as f32).hypot(y.max(h - y) as f32) + 3.0;
+    2.0 + reach * e
+}
+
+fn blend_reveal_annulus(
+    dst: &mut [u32],
+    from: &[u32],
+    target: &[u32],
+    w: i32,
+    h: i32,
+    cx: i32,
+    cy: i32,
+    prev_r: f32,
+    r: f32,
+    feather: f32,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let need = (w as usize).saturating_mul(h as usize);
+    if dst.len() < need || from.len() < need || target.len() < need {
+        return;
+    }
+    let feather = feather.max(0.5);
+    let r_outer = r + feather;
+    let r_inner = (r - feather).max(0.0);
+    let r_skip = (prev_r - feather - 1.5).max(0.0);
+    let r_outer2 = r_outer * r_outer;
+    let r_inner2 = r_inner * r_inner;
+    let r_skip2 = r_skip * r_skip;
+    let span = r_outer.ceil() as i32 + 1;
+    let y0 = (cy - span).max(0);
+    let y1 = (cy + span).min(h - 1);
+    let inv_width = 1.0 / (2.0 * feather);
+    for py in y0..=y1 {
+        let dy = (py - cy) as f32;
+        let dy2 = dy * dy;
+        if dy2 > r_outer2 {
+            continue;
+        }
+        let row = (py as usize) * (w as usize);
+        let outer_dx = (r_outer2 - dy2).max(0.0).sqrt().ceil() as i32 + 1;
+        let skip_dx = if dy2 < r_skip2 { ((r_skip2 - dy2).sqrt().floor() as i32 - 1).max(-1) } else { -1 };
+        let skip_safe = if dy2 < r_skip2 { (r_skip2 - dy2).sqrt().ceil() as i32 + 1 } else { 0 };
+        let inner_safe = if dy2 < r_inner2 && r_skip <= r_inner {
+            ((r_inner2 - dy2).sqrt().floor() as i32 - 1).max(-1)
+        } else {
+            -1
+        };
+
+        let mut paint_span = |sx: i32, ex: i32, is_left: bool| {
+            let sx = sx.max(0);
+            let ex = ex.min(w - 1);
+            if sx > ex {
+                return;
+            }
+            let (solid_lo, solid_hi) = if inner_safe >= 0 {
+                if skip_safe == 0 {
+                    (sx.max(cx - inner_safe), ex.min(cx + inner_safe))
+                } else if is_left {
+                    (sx.max(cx - inner_safe), ex.min(cx - skip_safe))
+                } else {
+                    (sx.max(cx + skip_safe), ex.min(cx + inner_safe))
+                }
+            } else {
+                (1, 0)
+            };
+            let scalar = |dst: &mut [u32], from_px: i32, to_px: i32| {
+                for px in from_px..=to_px {
+                    let dx = (px - cx) as f32;
+                    let d2 = dx * dx + dy2;
+                    if d2 > r_outer2 || d2 < r_skip2 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    if d2 <= r_inner2 {
+                        dst[idx] = target[idx];
+                    } else {
+                        let dist = d2.sqrt();
+                        let a = ((r_outer - dist) * inv_width).clamp(0.0, 1.0);
+                        dst[idx] = lerp_bgra_opaque(from[idx], target[idx], a);
+                    }
+                }
+            };
+            if solid_lo <= solid_hi {
+                if sx < solid_lo {
+                    scalar(dst, sx, solid_lo - 1);
+                }
+                dst[row + solid_lo as usize..=row + solid_hi as usize]
+                    .copy_from_slice(&target[row + solid_lo as usize..=row + solid_hi as usize]);
+                if solid_hi < ex {
+                    scalar(dst, solid_hi + 1, ex);
+                }
+            } else {
+                scalar(dst, sx, ex);
+            }
+        };
+
+        if skip_dx < 0 {
+            paint_span(cx - outer_dx, cx + outer_dx, true);
+        } else {
+            paint_span(cx - outer_dx, cx - skip_dx, true);
+            paint_span(cx + skip_dx.max(1), cx + outer_dx, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesa_reveal_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_reveal_covers_every_corner_even_off_center() {
+        for (width, height) in [(3840, 2160), (1080, 1920)] {
+            let (x, y) = (width / 5, height * 4 / 5);
+            let r0 = reveal_radius_f32(width, height, x, y, 0.0);
+            let r25 = reveal_radius_f32(width, height, x, y, 0.25);
+            let r50 = reveal_radius_f32(width, height, x, y, 0.5);
+            let radius = reveal_radius_f32(width, height, x, y, 1.0);
+            assert_eq!(r0, 2.0);
+            assert!(r0 < r25 && r25 < r50 && r50 < radius);
+            for (cx, cy) in [(0, 0), (width, 0), (0, height), (width, height)] {
+                assert!(((cx - x) as f32).hypot((cy - y) as f32) <= radius);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_wall_key_normalizes_case_and_slashes() {
+        let a = normalize_wall_key("  C:/Users/Test/Wall.PNG ", 10, false, 0xFF00_0000, None);
+        let b = normalize_wall_key("c:\\users\\test\\wall.png", 10, false, 0xFF00_0000, None);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn should_defer_workspace_transition_blocks_during_slide_or_mc_close() {
+        assert!(!should_defer_workspace_transition(false, false));
+        assert!(should_defer_workspace_transition(true, false));
+        assert!(should_defer_workspace_transition(false, true));
+        assert!(should_defer_workspace_transition(true, true));
+    }
+
+    #[test]
+    fn blend_reveal_annulus_smooths_edge_and_preserves_continuity_on_interrupt() {
+        let (w, h) = (32, 32);
+        let from = vec![0xFF00_0000u32; (w * h) as usize];
+        let target = vec![0xFFFF_FFFFu32; (w * h) as usize];
+        let mut dst = from.clone();
+
+        blend_reveal_annulus(&mut dst, &from, &target, w, h, 16, 16, 0.0, 6.0, 2.5);
+        // Center is fully target
+        assert_eq!(dst[(16 * w + 16) as usize], 0xFFFF_FFFF);
+        // Edge pixel at dist == 6.0 (between r-2.5 and r+2.5) is blended
+        let edge = dst[(16 * w + 22) as usize] & 0xFF;
+        assert!(edge > 0 && edge < 255);
+        // Outside pixel at dist == 14 is still from
+        assert_eq!(dst[(16 * w + 30) as usize], 0xFF00_0000);
+
+        // Interruption: start a new reveal using the interrupted dst as new from
+        let target2 = vec![0xFF00_00FFu32; (w * h) as usize];
+        let interrupted_from = dst.clone();
+        blend_reveal_annulus(&mut dst, &interrupted_from, &target2, w, h, 8, 8, 0.0, 3.0, 2.5);
+        // New center gets target2, while old untouched region preserves interrupted state
+        assert_eq!(dst[(8 * w + 8) as usize], 0xFF00_00FF);
+        assert_eq!(dst[(16 * w + 16) as usize], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn dib_section_reads_top_down_create_dib_section() {
+        unsafe {
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 64,
+                    biHeight: -32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let hb = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            assert!(!hb.is_invalid() && !bits.is_null());
+            let slice = std::slice::from_raw_parts_mut(bits as *mut u32, 64 * 32);
+            slice[0] = 0xFF12_3456;
+            slice[64 * 32 - 1] = 0xFF65_4321;
+            assert!(dib_section(hb, 64, 32).is_some());
+            let copied = dib_pixels_copy(hb, 64, 32).expect("dib_pixels_copy should read top-down DIB");
+            assert_eq!(copied.len(), 64 * 32);
+            assert_eq!(copied[0], 0xFF12_3456);
+            assert_eq!(copied[64 * 32 - 1], 0xFF65_4321);
+            let _ = DeleteObject(hb);
+        }
+    }
+
+    #[test]
+    fn reveal_center_stays_near_center_and_varies() {
+        let (w, h) = (1920, 1080);
+        let seeds = [0u64, 0x1234_5678_9ABC_DEF0, 0xDEAD_BEEF_CAFE_BABE, u64::MAX];
+        let mut centers = Vec::new();
+        for seed in seeds {
+            let (cx, cy) = reveal_center(w, h, seed);
+            assert!(cx >= (w as f32 * 0.35) as i32 && cx <= (w as f32 * 0.65) as i32);
+            assert!(cy >= (h as f32 * 0.35) as i32 && cy <= (h as f32 * 0.65) as i32);
+            centers.push((cx, cy));
+        }
+        assert!(centers.windows(2).any(|p| p[0] != p[1]));
+    }
+
+    #[test]
+    fn blend_reveal_annulus_matches_reference_per_pixel() {
+        fn naive_ref(
+            dst: &mut [u32],
+            from: &[u32],
+            target: &[u32],
+            w: i32,
+            h: i32,
+            cx: i32,
+            cy: i32,
+            prev_r: f32,
+            r: f32,
+            feather: f32,
+        ) {
+            let feather = feather.max(0.5);
+            let r_outer = r + feather;
+            let r_inner = (r - feather).max(0.0);
+            let r_skip = (prev_r - feather - 1.5).max(0.0);
+            let r_outer2 = r_outer * r_outer;
+            let r_inner2 = r_inner * r_inner;
+            let r_skip2 = r_skip * r_skip;
+            let inv_width = 1.0 / (2.0 * feather);
+            for py in 0..h {
+                let dy = (py - cy) as f32;
+                let dy2 = dy * dy;
+                let row = (py as usize) * (w as usize);
+                for px in 0..w {
+                    let dx = (px - cx) as f32;
+                    let d2 = dx * dx + dy2;
+                    if d2 > r_outer2 || d2 < r_skip2 {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    if d2 <= r_inner2 {
+                        dst[idx] = target[idx];
+                    } else {
+                        let a = ((r_outer - d2.sqrt()) * inv_width).clamp(0.0, 1.0);
+                        dst[idx] = lerp_bgra_opaque(from[idx], target[idx], a);
+                    }
+                }
+            }
+        }
+
+        let (w, h) = (97, 73);
+        let from: Vec<u32> = (0..(w * h) as u32).map(|i| 0xFF10_0000 | (i.wrapping_mul(17) & 0x00FF_FFFF)).collect();
+        let target: Vec<u32> = (0..(w * h) as u32).map(|i| 0xFF20_0000 | (i.wrapping_mul(31) & 0x00FF_FFFF)).collect();
+        for &(cx, cy, prev_r, r) in &[(48, 36, 0.0, 18.5), (5, 4, 12.0, 40.0), (92, 68, 25.0, 130.0)] {
+            let mut got = from.clone();
+            let mut want = from.clone();
+            blend_reveal_annulus(&mut got, &from, &target, w, h, cx, cy, prev_r, r, 2.5);
+            naive_ref(&mut want, &from, &target, w, h, cx, cy, prev_r, r, 2.5);
+            assert_eq!(got, want, "mismatch for ({cx},{cy}) {prev_r}->{r}");
+        }
+    }
+
+    #[test]
+    fn wall_cache_lru_reuses_and_enforces_byte_and_entry_limits() {
+        let mut cache = Vec::new();
+        let mut builds = 0usize;
+        let a = wall_cache_get_or_insert_with_limits(&mut cache, "a", 2, 2, 3, 64, || {
+            builds += 1;
+            vec![1; 4]
+        });
+        let b = wall_cache_get_or_insert_with_limits(&mut cache, "b", 2, 2, 3, 64, || {
+            builds += 1;
+            vec![2; 4]
+        });
+        let c = wall_cache_get_or_insert_with_limits(&mut cache, "c", 2, 2, 3, 64, || {
+            builds += 1;
+            vec![3; 4]
+        });
+        assert_eq!(builds, 3);
+        assert_eq!(cache.len(), 3);
+        // Hit "a" promotes it to MRU and avoids rebuilding
+        let a2 = wall_cache_get_or_insert_with_limits(&mut cache, "a", 2, 2, 3, 64, || {
+            builds += 1;
+            vec![99; 4]
+        });
+        assert_eq!(builds, 3);
+        assert!(Arc::ptr_eq(&a, &a2));
+        // Inserting "d" evicts LRU ("b"), keeping "c" and "a"
+        let _d = wall_cache_get_or_insert_with_limits(&mut cache, "d", 2, 2, 3, 64, || {
+            builds += 1;
+            vec![4; 4]
+        });
+        assert!(!cache.iter().any(|x| x.key == "b"));
+        assert!(cache.iter().any(|x| x.key == "a"));
+        assert!(cache.iter().any(|x| x.key == "c"));
+        let _ = b;
+        let _ = c;
+
+        // Byte budget eviction: each 4-u32 entry is 16 bytes; max_bytes=32 keeps at most 2 entries even when max_entries=6
+        let _e = wall_cache_get_or_insert_with_limits(&mut cache, "e", 2, 2, 6, 32, || vec![5; 4]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.last().unwrap().key, "e");
+    }
+
+    #[test]
+    fn stable_wall_hash_is_deterministic_and_clears_transient_bit() {
+        let h1 = stable_wall_hash("c:\\wall\\a.png|10|false|0|None", 1920, 1080);
+        let h2 = stable_wall_hash("c:\\wall\\a.png|10|false|0|None", 1920, 1080);
+        let h3 = stable_wall_hash("c:\\wall\\b.png|10|false|0|None", 1920, 1080);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, 0);
+        assert_eq!(h1 & TRANSIENT_WALL_KEY_BIT, 0);
+    }
+}
+
+fn reveal_frame(m: &mut Mon) -> bool {
+    let duration = 0.75 * crate::anim::velocidade().max(0.5);
+    let (t, x, y, prev_r) = {
+        let Some(anim) = &m.reveal else { return false };
+        (
+            (anim.started.elapsed().as_secs_f32() / duration).min(1.0),
+            anim.center.0,
+            anim.center.1,
+            anim.last_r,
+        )
+    };
+    let (w, h) = (m.r.right - m.r.left, m.r.bottom - m.r.top);
+    let r = reveal_radius_f32(w, h, x, y, t);
+    unsafe {
+        if t < 1.0 {
+            let need = (w.max(0) as usize).saturating_mul(h.max(0) as usize);
+            let used_aa = if let Some(anim) = m.reveal.as_ref() {
+                if anim.from_px.len() == need {
+                    if let (Some(dst_ds), Some(src_ds)) = (dib_section(m.wall, w, h), dib_section(anim.target, w, h)) {
+                        let _ = GdiFlush();
+                        let dst = std::slice::from_raw_parts_mut(dst_ds.dsBm.bmBits as *mut u32, need);
+                        let src = std::slice::from_raw_parts(src_ds.dsBm.bmBits as *const u32, need);
+                        blend_reveal_annulus(dst, &anim.from_px, src, w, h, x, y, prev_r, r, 2.5);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !used_aa {
+                if let Some(anim) = m.reveal.as_ref() {
+                    let src = CreateCompatibleDC(m.wall_dc);
+                    if !src.is_invalid() {
+                        let old = SelectObject(src, anim.target);
+                        let ri = r.ceil() as i32;
+                        let clip = CreateEllipticRgn(x - ri, y - ri, x + ri + 1, y + ri + 1);
+                        SelectClipRgn(m.wall_dc, clip);
+                        let _ = BitBlt(m.wall_dc, 0, 0, w, h, src, 0, 0, SRCCOPY);
+                        SelectClipRgn(m.wall_dc, HRGN::default());
+                        let _ = DeleteObject(clip);
+                        SelectObject(src, old);
+                        let _ = DeleteDC(src);
+                    }
+                }
+            }
+            let now_ms = GetTickCount();
+            let mut update_glass = false;
+            if let Some(anim) = m.reveal.as_mut() {
+                anim.last_r = r;
+                if m.primary && (anim.last_glass_ms == 0 || now_ms.wrapping_sub(anim.last_glass_ms) >= 80) {
+                    anim.last_glass_ms = now_ms.max(1);
+                    update_glass = true;
+                }
+            }
+            m.frame_generation = m.frame_generation.wrapping_add(1);
+            if update_glass {
+                crate::backdrop::rg::papel_trocou();
+            }
+            invalidate(m);
+            return false;
+        }
+        if finish_mon_reveal(m) && m.primary {
+            // fim da troca do papel: captura a mesa de novo, senão o vidro do Dock seguia mostrando
+            // o papel antigo nas capturas guardadas (Discord, 16/12)
+            crate::backdrop::rg::papel_novo();
+            menubar::apply_theme();
+        }
+    }
+    true
+}
+
+/// a data de modificação do papel de parede: Some(data) do cache (relida numa thread a cada 5 s); None = ainda não
+/// lida (a thread lê e recarrega a mesa)
+fn data_do_papel(path: &str) -> Option<Option<std::time::SystemTime>> {
+    static DATAS: Mutex<Vec<(String, Option<std::time::SystemTime>, u64)>> = Mutex::new(Vec::new());
+    static LENDO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if path.is_empty() || shell::foto() || path == PONTILHADO_S1 {
+        return Some(if path.is_empty() || path == PONTILHADO_S1 { None } else { std::fs::metadata(path).and_then(|m| m.modified()).ok() });
+    }
+    let agora = unsafe { GetTickCount64() };
+    let achado = DATAS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == path).map(|x| (x.1, x.2));
+    let vencido = achado.is_none_or(|(_, em)| agora.saturating_sub(em) > 5000);
+    if vencido {
+        let mut l = LENDO.lock().unwrap_or_else(|e| e.into_inner());
+        if !l.iter().any(|x| x == path) {
+            l.push(path.to_string());
+            let p = path.to_string();
+            let primeira = achado.is_none();
+            std::thread::spawn(move || {
+                let d = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                let mudou = {
+                    let mut v = DATAS.lock().unwrap_or_else(|e| e.into_inner());
+                    let em = unsafe { GetTickCount64() };
+                    match v.iter_mut().find(|x| x.0 == p) {
+                        Some(x) => {
+                            let m = x.1 != d;
+                            (x.1, x.2) = (d, em);
+                            m
+                        }
+                        None => {
+                            v.push((p.clone(), d, em));
+                            true
+                        }
+                    }
+                };
+                LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != p);
+                if mudou || primeira {
+                    shell::na_interface(Box::new(load_wallpapers));
+                }
+            });
+        }
+    }
+    achado.map(|(d, _)| d)
+}
+/// os papéis de parede decodificados numa thread (chave, largura, altura, pixels) e os que estão sendo lidos
+static PAPEL_PRONTO: Mutex<Vec<(String, i32, i32, Vec<u32>)>> = Mutex::new(Vec::new());
+static PAPEL_LENDO: Mutex<Vec<(String, i32, i32)>> = Mutex::new(Vec::new());
 fn load_wallpapers() {
-    let wl = read_wall();
+    if workspace_transition_deferred() {
+        return;
+    }
+    observe_workspace();
+    let recent_switch = s().workspace_changed.is_some_and(|at| at.elapsed().as_secs_f32() < 3.0);
+    let animate = !s().live && crate::anim::workspace_anims() && !comum::weather_sky::windows_reduces_motion() && recent_switch;
+    let wl = read_wall_effective(recent_switch);
     let lista = papel_monitores();
+    let mut any_immediate = false;
+    let mut any_first_init = false;
+    let mut any_changed = false;
+    let mut wall_cache = std::mem::take(&mut s().wall_cache);
     for m in s().mons.iter_mut() {
         if m.wall_dc.is_invalid() {
             continue;
         }
         let (ww, hh) = (m.r.right - m.r.left, m.r.bottom - m.r.top);
-        let wm = wall_for(&m.r, &wl, &lista);
-        let nb = build_wall(ww, hh, &wm, m.wall_dc);
+        let mut wm = wall_for(&m.r, &wl, &lista);
+        if liquid::system1_pontilhado() {
+            wm.path = PONTILHADO_S1.into(); // System 1: a mesa pontilhada (o papel do Windows continua o mesmo)
+        }
+        // a data do arquivo numa thread (cache de 5 s): na thread da interface o papel num disco ocupado travava
+        let Some(modified) = data_do_papel(&wm.path) else { continue };
+        let key = normalize_wall_key(&wm.path, wm.style, wm.tile, wm.bg, modified);
+        if m.reveal.as_ref().is_some_and(|r| r.target_id == key) {
+            continue;
+        }
+        if m.reveal.is_none() && m.wall_id == key {
+            continue;
+        }
+        // a imagem decodificada numa thread (um JPG de 4096 px levava ~0,8 s na thread da interface: o primeiro
+        // desenho da mesa, e qualquer troca); até chegar fica o papel de antes (ou a cor sólida da mesa)
+        if !shell::foto() && !key.is_empty() && !wall_cache.iter().any(|c| c.key == key && c.w == ww && c.h == hh) {
+            let pronto = {
+                let mut v = PAPEL_PRONTO.lock().unwrap_or_else(|e| e.into_inner());
+                v.iter().position(|x| x.0 == key && x.1 == ww && x.2 == hh).map(|i| v.remove(i).3)
+            };
+            match pronto {
+                Some(px) => {
+                    let _ = wall_cache_get_or_insert(&mut wall_cache, &key, ww, hh, || px);
+                }
+                None => {
+                    let mut lendo = PAPEL_LENDO.lock().unwrap_or_else(|e| e.into_inner());
+                    if !lendo.iter().any(|x| x.0 == key && x.1 == ww && x.2 == hh) {
+                        lendo.push((key.clone(), ww, hh));
+                        let (k2, w2) = (key.clone(), wm.clone());
+                        std::thread::spawn(move || {
+                            unsafe {
+                                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                            }
+                            let mut data = build_wall_px(ww, hh, &w2);
+                            for c in data.iter_mut() {
+                                *c |= 0xFF00_0000;
+                            }
+                            PAPEL_PRONTO.lock().unwrap_or_else(|e| e.into_inner()).push((k2.clone(), ww, hh, data));
+                            PAPEL_LENDO.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !(x.0 == k2 && x.1 == ww && x.2 == hh));
+                            shell::na_interface(Box::new(load_wallpapers));
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        let (nb, nb_px) = build_wall_cached(ww, hh, &wm, m.wall_dc, &key, &mut wall_cache);
         if nb.is_invalid() {
             continue;
         }
+        let had_active_reveal = unsafe { finish_mon_reveal(m) };
+        let initialized = had_active_reveal || !m.wall_id.is_empty() || m.paused_reveal;
+        m.paused_reveal = false;
+        any_changed = true;
         unsafe {
+            let _ = KillTimer(m.h, REVEAL_TIMER);
+            if animate && initialized {
+                let need = (ww.max(0) as usize).saturating_mul(hh.max(0) as usize);
+                let from_px = if m.reveal.is_none() {
+                    if let Some(prev) = m.wall_px.as_ref().filter(|p| p.len() == need) {
+                        Arc::clone(prev)
+                    } else {
+                        Arc::new(dib_pixels_copy(m.wall, ww, hh).unwrap_or_default())
+                    }
+                } else {
+                    Arc::new(dib_pixels_copy(m.wall, ww, hh).unwrap_or_default())
+                };
+                use std::hash::{BuildHasher, RandomState};
+                let seed = RandomState::new().hash_one((m.h.0 as usize, std::time::Instant::now()));
+                let center = reveal_center(ww, hh, seed);
+                if SetTimer(m.h, REVEAL_TIMER, 16, None) != 0 {
+                    log!("mesa: revelação circular ({ww}x{hh}, centro {},{}, aa={})", center.0, center.1, !from_px.is_empty());
+                    m.wall_id.clear();
+                    m.wall_px = None;
+                    m.reveal = Some(WallReveal {
+                        target: nb,
+                        target_id: key,
+                        target_px: nb_px,
+                        from_px,
+                        center,
+                        started: std::time::Instant::now(),
+                        last_r: 0.0,
+                        last_glass_ms: 0,
+                    });
+                    continue;
+                }
+            }
+            m.reveal = None;
             SelectObject(m.wall_dc, nb);
             if !m.wall.is_invalid() {
                 let _ = DeleteObject(m.wall);
             }
         }
         m.wall = nb;
+        m.wall_id = key;
+        m.wall_px = Some(nb_px);
+        m.frame_generation = m.frame_generation.wrapping_add(1);
+        any_immediate = true;
+        if !initialized {
+            any_first_init = true;
+        }
         invalidate(m);
-        crate::backdrop::rg::papel_novo(); // idem: o papel da mesa chegou depois da montagem
     }
-    log!("mesa: papel de parede {} (estilo {}{})", wl.path, wl.style, if wl.tile { ", lado a lado" } else { "" });
-    menubar::apply_theme(); // a barra (transparente no Tahoe) refaz a cor do texto
+    s().wall_cache = wall_cache;
+    if any_immediate {
+        // papel novo (no arranque ou trocado): o vidro captura a mesa de novo, não só remonta
+        crate::backdrop::rg::papel_novo();
+        let _ = any_first_init;
+    }
+    if any_changed {
+        log!("mesa: papel de parede {} (estilo {}{})", wl.path, wl.style, if wl.tile { ", lado a lado" } else { "" });
+    }
+    if any_immediate {
+        menubar::apply_theme(); // a barra (transparente no Tahoe) refaz a cor do texto
+    }
 }
 
 // ------------------------------------------------------------------ grade
@@ -962,7 +1867,10 @@ fn arrange(forget_saved: bool) {
     // barra ainda sem o tamanho) vai para outro lugar só por enquanto: o lugar guardado não é apagado
     let mut provisorio: Vec<usize> = Vec::new();
     let lv = livre();
-    for i in 0..st.items.len() {
+    // quem já está na tela fica com a casa dele: um item novo com um lugar velho guardado (de um arquivo apagado com o
+    // mesmo nome) tomava a casa e o dono dela ia para o lugar do clique, parecendo que os dois trocaram de lugar
+    let ordem: Vec<usize> = (0..st.items.len()).filter(|&i| st.items[i].col >= 0).chain((0..st.items.len()).filter(|&i| st.items[i].col < 0)).collect();
+    for i in ordem {
         let it = &mut st.items[i];
         if forget_saved {
             (it.col, it.row, it.ox, it.oy) = (-1, -1, 0.0, 0.0);
@@ -1064,7 +1972,9 @@ static DISCOS_MASCARA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 static DISCOS_AJ: AtomicI32 = AtomicI32::new(-1);
 /// bit 1: discos internos, bit 2: externos
 fn discos_aj() -> i32 {
-    (shell::setting("mesa_discos_internos", "0") == "1") as i32 | ((shell::setting("mesa_discos_externos", "0") == "1") as i32) << 1
+    // System 1 sem Dock: o disco do sistema na mesa, como o disquete do Mac de 1984 (é por ele que se abre o Finder)
+    let s1 = liquid::system1_ajuste() && shell::setting("system1_dock", "0") != "1";
+    (shell::setting("mesa_discos_internos", "0") == "1" || s1) as i32 | ((shell::setting("mesa_discos_externos", "0") == "1") as i32) << 1
 }
 /// disco "fixo" que na verdade está na USB, no Thunderbolt/1394 ou num cartão (o HD externo aparece como DRIVE_FIXED)
 fn disco_na_usb(raiz: &str) -> bool {
@@ -1214,6 +2124,43 @@ fn display_name(path: &str, fallback: &str) -> String {
     }
     fallback.to_string()
 }
+/// o nome de exibição de um item da mesa (SHGetFileInfo) pelo cache; sem ele, o nome do arquivo agora e o de verdade
+/// lido numa thread (a mesa se refaz quando chega). Na thread da interface, uma pasta num disco ocupado travava
+pub fn nome_na_mesa(path: &str, fname: &str) -> String {
+    static NOMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    static PEDIDOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if shell::foto() {
+        return display_name(path, fname);
+    }
+    if let Some(n) = NOMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(path)) {
+        return n.clone();
+    }
+    let mut p = PEDIDOS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.iter().any(|x| x == path) {
+        let primeiro = p.is_empty();
+        p.push(path.to_string());
+        if primeiro {
+            std::thread::spawn(|| {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                loop {
+                    let lote: Vec<String> = std::mem::take(&mut *PEDIDOS.lock().unwrap_or_else(|e| e.into_inner()));
+                    if lote.is_empty() {
+                        break;
+                    }
+                    for caminho in lote {
+                        let nome_arq = caminho.rsplit('\\').next().unwrap_or(&caminho).to_string();
+                        let n = display_name(&caminho, &nome_arq);
+                        NOMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(caminho, n);
+                    }
+                }
+                post_ctl(WM_MS_CHANGED);
+            });
+        }
+    }
+    fname.to_string()
+}
 pub fn show_hidden() -> bool {
     shell::setting("mesa_ocultos", "0") == "1"
 }
@@ -1249,7 +2196,7 @@ fn reload() {
             }
             let path = format!("{dir}\\{fname}");
             let mut it = Item { key: lower(&path), dir: md.is_dir(), hidden, mtime: md.last_write_time(), col: -1, row: -1, kind: -1, ..Default::default() };
-            it.name = display_name(&path, &fname);
+            it.name = nome_na_mesa(&path, &fname);
             it.path = path;
             // o item renomeado agora há pouco herda a miniatura do antigo (sem ela, a prévia sumia até recarregar)
             let chave = if old.contains_key(&it.key) {
@@ -1276,7 +2223,17 @@ fn reload() {
     // GitHub #10: os discos na frente (sem lugar guardado, ficam no topo da grade da direita, como no Mac)
     DISCOS_AJ.store(discos_aj(), Ordering::Relaxed);
     if DISCOS_SUJO.load(Ordering::Relaxed) {
-        ler_discos();
+        // numa thread: GetVolumeInformationW, o \\.\X: do disco na USB e o nome de exibição tocam em cada disco, e um
+        // disco ocupado (uma cópia grande no F:) segurava a thread da interface por segundos (18/12: 8,6 s). A mesa
+        // fica com a lista de antes e se refaz quando a nova chega
+        static LENDO: AtomicBool = AtomicBool::new(false);
+        if !LENDO.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                ler_discos();
+                LENDO.store(false, Ordering::SeqCst);
+                post_ctl(WM_MS_CHANGED);
+            });
+        }
     }
     let discos: Vec<Item> = DISCOS
         .lock()
@@ -1312,10 +2269,21 @@ fn reload() {
     }
 }
 fn queue_icons() {
+    queue_icons_em(false);
+}
+/// relê os ícones de todos sem tirar os atuais da tela (take_icons troca cada um quando o novo chega)
+fn renova_icones() {
+    ICON_GEN.fetch_add(1, Ordering::Relaxed);
+    for it in s().items.iter_mut() {
+        it.loading = false;
+    }
+    queue_icons_em(true);
+}
+fn queue_icons_em(todos: bool) {
     let st = s();
     let mut todo = Vec::new();
     for it in st.items.iter_mut() {
-        if !it.stack && it.px.is_empty() && !it.loading {
+        if !it.stack && (todos || it.px.is_empty()) && !it.loading {
             it.loading = true;
             todo.push((it.path.clone(), it.disco));
         }
@@ -1567,11 +2535,25 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
         let Ok(lay) = ui::dw().CreateTextLayout(&w(&it.name), &tf, lb.right - lb.left, lb.bottom - lb.top) else { continue };
         let claro = !it.sel && nome_escuro() && label_on_light(&lb);
         let la = if it.hidden { if it.sel { 0.85 } else { 0.55 } } else { 1.0 };
+        if liquid::system1() {
+            // System 1: o nome em preto numa faixa branca sobre o pontilhado; selecionado, invertido
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            let _ = lay.GetMetrics(&mut tm);
+            let h = tm.height.min(lb.bottom - lb.top);
+            br.SetColor(&if it.sel { col(0.0, 0.0, 0.0, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
+            rt.FillRectangle(&rf((lb.left + tm.left - 2.0 * k).round(), lb.top.round(), (lb.left + tm.left + tm.width + 2.0 * k).round(), (lb.top + h).round()), &br);
+            let aa = rt.GetTextAntialiasMode();
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
+            br.SetColor(&if it.sel { col(1.0, 1.0, 1.0, 1.0) } else { col(0.0, 0.0, 0.0, 1.0) });
+            rt.DrawTextLayout(pt(lb.left, lb.top), &lay, &br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            rt.SetTextAntialiasMode(aa);
+            continue;
+        }
         if it.sel {
             let mut tm = DWRITE_TEXT_METRICS::default();
             let _ = lay.GetMetrics(&mut tm);
             let h = tm.height.min(lb.bottom - lb.top);
-            br.SetColor(&col(0.04, 0.38, 0.88, 1.0));
+            br.SetColor(&ui::destaque_ou(col(0.04, 0.38, 0.88, 1.0)));
             rt.FillRoundedRectangle(&comum::rr(rf(lb.left + tm.left - 4.0 * k, lb.top - k, lb.left + tm.left + tm.width + 4.0 * k, lb.top + h + k), 4.0 * k, 4.0 * k), &br);
         } else if !claro {
             // sombra do nome, como no Mac
@@ -1611,8 +2593,9 @@ fn label_on_light(lb: &D2D_RECT_F) -> bool {
     }
     static PX: Global<Option<Px>> = Global::new(None);
     unsafe {
-        if s().live {
+        if s().live && !crate::papel_din::mostrando() {
             // papel de parede animado: o papel de parede não está na mesa; vale a medida da tela (refresh_live_labels)
+            // (o papel dinâmico próprio deixa o quadro parado na mesa: a cor sai dele, sem copiar a tela)
             return LIVE_LIGHT.get().get(&label_key(lb)).copied().unwrap_or(false);
         }
         let Some(p) = primary() else { return false };
@@ -1849,7 +2832,7 @@ fn refresh_live_labels() {
     let st = s();
     let Some(p) = primary() else { return };
     // sem o nome escuro não há o que medir: a thread para e nenhuma cópia da tela é feita
-    if !st.live || !nome_escuro() {
+    if !st.live || crate::papel_din::mostrando() || !nome_escuro() {
         LS_RODANDO.store(false, Ordering::SeqCst);
         LIVE_LIGHT.get().clear();
         if let Ok(mut g) = LS_PEDIDO.lock() {
@@ -2208,6 +3191,29 @@ fn open_item(it: &Item) {
     if shell::open_calculator(&it.path) || nomes::abrir_no_app_mac(&it.path) {
         return;
     }
+    // programas e instaladores: pergunta antes de abrir (Abrir / Abrir como Administrador / Cancelar)
+    if !dir {
+        let alvo = if ext_of(&target) == ".lnk" { lnk_target(&it.path).unwrap_or_default() } else { String::new() };
+        let ext_exe = if alvo.is_empty() { ext_of(&target) } else { ext_of(&alvo) };
+        if nomes::confirmar_programa(&ext_exe, &alvo) {
+            let icone = if alvo.is_empty() { target.clone() } else { alvo };
+            let (p, d) = (it.path.clone(), parent(&it.path));
+            crate::alertas::escolher(
+                &tr("Abrir “{}”?").replace("{}", &it.name),
+                &tr("Ele é um programa ou instalador e pode fazer alterações neste computador."),
+                &tr("Abrir"),
+                &tr("Cancelar"),
+                &tr("Abrir como Administrador"),
+                Box::new(move |r| match r {
+                    1 => shell::abrir(None, &p, "", &d, SW_SHOWNORMAL),
+                    2 => shell::abrir(Some("runas"), &p, "", &d, SW_SHOWNORMAL),
+                    _ => {}
+                }),
+                &icone,
+            );
+            return;
+        }
+    }
     shell::abrir(None, &it.path, "", &parent(&it.path), SW_SHOWNORMAL);
 }
 fn open_selection() {
@@ -2291,17 +3297,26 @@ fn new_folder(client: POINT) {
         log!("mesa: ERRO criando pasta ({e})");
         return;
     }
+    esquece_lugar(&p);
     let (c, r) = cell_at(client);
     st.drop_hint = POINT { x: c, y: r };
     st.drop_hint_at = unsafe { GetTickCount() };
     st.rename_after = lower(&p);
     reload();
 }
+/// o item criado agora nasce onde foi o clique, não no lugar guardado de um item antigo apagado com o mesmo nome
+fn esquece_lugar(p: &str) {
+    let st = s();
+    let k = lower(p);
+    st.pos.remove(&k);
+    st.off.remove(&k);
+}
 /// Novo Arquivo › (issue #454): o arquivo do tipo escolhido no lugar do clique, já com o nome em edição
 fn new_file(client: POINT, t: &comum::novoarq::Tipo) {
     let st = s();
     match comum::novoarq::criar(&st.user_desk, t) {
         Ok(p) => {
+            esquece_lugar(&p);
             let (c, r) = cell_at(client);
             st.drop_hint = POINT { x: c, y: r };
             st.drop_hint_at = unsafe { GetTickCount() };
@@ -2776,7 +3791,9 @@ fn start_drag(idx: usize) {
         let ib = icon_box(&st.items[idx]);
         st.grab = POINT { x: c.x - p.r.left - ib.left as i32, y: c.y - p.r.top - ib.top as i32 };
         imagem_do_arraste(&obj, &st.items[idx], st.grab, ib.right - ib.left);
+        arrastando(true);
         let _ = SHDoDragDrop(p.h, &obj, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        arrastando(false);
     }
     st.drag_src = false;
     st.drag_anchor = -1;
@@ -2818,8 +3835,10 @@ fn item_menu(h: HWND, screen: POINT, idx: usize) {
         return;
     }
     if r.extra == 2 {
-        let n = comum::novoarq::fixar_no_launchpad(&paths);
-        log!("mesa: {n} de {} itens adicionados ao Launchpad", paths.len());
+        match comum::novoarq::fixar_no_launchpad(&paths) {
+            Ok(n) => log!("mesa: {n} de {} itens adicionados ao Launchpad", paths.len()),
+            Err(e) => log!("mesa: não gravou o Launchpad ({e})"),
+        }
         return;
     }
     if r.chosen || r.rename {
@@ -2969,7 +3988,8 @@ fn lp_point(l: LPARAM) -> POINT {
     POINT { x: get_x_lparam(l), y: get_y_lparam(l) }
 }
 fn live_background_host(is_primary: bool, point: POINT) -> HWND {
-    if s().live && (!is_primary || hit_client(point) < 0) {
+    // o papel dinâmico próprio não recebe cliques: o vazio da mesa continua sendo a mesa
+    if s().live && !crate::papel_din::mostrando() && (!is_primary || hit_client(point) < 0) {
         explorer_progman()
     } else {
         HWND::default()
@@ -3022,6 +4042,13 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             }
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == REVEAL_TIMER => {
+            let finished = mon.is_some_and(reveal_frame);
+            if finished && !st.mons.iter().any(|m| m.reveal.is_some()) {
+                crate::espaco_slide::on_reveal_finished();
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == 77 => {
             let _ = KillTimer(h, 77);
             if let Some(x) = mon {
@@ -3040,7 +4067,11 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                     // Explorador no fundo: logo acima da mesa dele (abaixo de todas as janelas)
                     let ed = top_explorer_desk();
                     if !ed.0.is_null() {
-                        let above = GetWindow(ed, GW_HWNDPREV).unwrap_or_default();
+                        let mut above = GetWindow(ed, GW_HWNDPREV).unwrap_or_default();
+                        // o papel dinâmico fica entre esta mesa e a do Explorador: conta como se não estivesse ali
+                        while !above.0.is_null() && above != h && crate::papel_din::e_classe(&class_of(above)) {
+                            above = GetWindow(above, GW_HWNDPREV).unwrap_or_default();
+                        }
                         if above == h {
                             wpos.flags |= SWP_NOZORDER;
                         } else {
@@ -3050,6 +4081,13 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 }
             }
             return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGED => {
+            let wpos = &*(l.0 as *const WINDOWPOS);
+            if wpos.flags.0 & SWP_NOZORDER.0 == 0 || wpos.flags.0 & SWP_SHOWWINDOW.0 != 0 {
+                crate::papel_din::mesa_mexeu(); // o papel dinâmico volta para logo abaixo desta mesa
+            }
+            return DefWindowProcW(h, m, wp, l);
         }
         WM_MOUSEACTIVATE => {
             let mut point = POINT::default();
@@ -3393,6 +4431,15 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             }
             return LRESULT(0);
         }
+        // Alt+F4 com a mesa na frente (Discord, build-69): o DefWindowProc virava SC_CLOSE -> WM_CLOSE -> DestroyWindow,
+        // a janela da mesa sumia com todos os ícones e só o 2º Alt+F4 (já no Progman do Explorador) abria a "Desligar o
+        // Windows", que piscava antes do alerta do Mac. Agora a mesa nunca fecha: o Alt+F4 abre o Desligar daqui
+        // (desligar.rs). Quem destrói a mesa é o próprio Shell, com DestroyWindow direto
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_CLOSE => {
+            crate::desligar::alt_f4_na_mesa();
+            return LRESULT(0);
+        }
+        WM_CLOSE => return LRESULT(0),
         WM_DESTROY => {
             if is_primary {
                 let _ = RevokeDragDrop(h);
@@ -3407,6 +4454,10 @@ unsafe extern "system" fn desk_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
 // ------------------------------------------------------------------ janelas da mesa
 fn free_mon(m: &mut Mon) {
     unsafe {
+        if !m.h.0.is_null() {
+            let _ = KillTimer(m.h, REVEAL_TIMER);
+        }
+        m.reveal = None;
         m.rt = None;
         if !m.wall_dc.is_invalid() {
             SelectObject(m.wall_dc, m.wall_old);
@@ -3427,6 +4478,63 @@ fn free_mon(m: &mut Mon) {
         }
     }
     *m = Mon::default();
+}
+fn stop_workspace_watch() {
+    let st = s();
+    unsafe {
+        if !st.ws_watch_stop.is_invalid() {
+            let _ = SetEvent(st.ws_watch_stop); // a thread fecha o próprio evento
+            st.ws_watch_stop = HANDLE::default();
+        }
+    }
+}
+fn start_workspace_watch() {
+    stop_workspace_watch();
+    let st = s();
+    unsafe {
+        let Ok(stop) = CreateEventW(None, true, false, None) else { return };
+        st.ws_watch_stop = stop;
+        let stop_v = stop.0 as isize;
+        std::thread::spawn(move || {
+            let stop_ev = HANDLE(stop_v as *mut _);
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"),
+                0,
+                KEY_NOTIFY,
+                &mut key,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(stop_ev);
+                return;
+            }
+            let Ok(reg_ev) = CreateEventW(None, false, false, None) else {
+                let _ = RegCloseKey(key);
+                let _ = CloseHandle(stop_ev);
+                return;
+            };
+            let hs = [stop_ev, reg_ev];
+            loop {
+                if RegNotifyChangeKeyValue(key, false, REG_NOTIFY_CHANGE_LAST_SET, reg_ev, true).is_err() {
+                    break;
+                }
+                let r = WaitForMultipleObjects(&hs, false, INFINITE).0;
+                if r == 1 {
+                    let ctl = HWND(CTL.load(Ordering::Relaxed) as *mut _);
+                    if !ctl.0.is_null() {
+                        let _ = PostMessageW(ctl, WM_MS_WORKSPACE, WPARAM(0), LPARAM(0));
+                    }
+                } else {
+                    break;
+                }
+            }
+            let _ = RegCloseKey(key);
+            let _ = CloseHandle(reg_ev);
+            let _ = CloseHandle(stop_ev);
+        });
+    }
 }
 fn stop_watch() {
     let st = s();
@@ -3532,7 +4640,9 @@ fn create_desk() {
         for (r, primary_) in monitor_rects() {
             let (ww, hh) = (r.right - r.left, r.bottom - r.top);
             let mut m = Mon { r, primary: primary_, ..Default::default() };
-            m.h = CreateWindowExW(WS_EX_TOOLWINDOW, DESK_CLASS, w!("Mesa"), WS_POPUP | WS_CLIPCHILDREN, r.left, r.top, ww, hh, None, None, st.hi, None).unwrap_or_default();
+            // issue #282: sem título, a mesa não aparece na lista "Janela" do compartilhar tela dos navegadores (o WebRTC pula
+            // janelas sem título); ninguém a procura pelo título (FindWindow só pela classe)
+            m.h = CreateWindowExW(WS_EX_TOOLWINDOW, DESK_CLASS, w!(""), WS_POPUP | WS_CLIPCHILDREN, r.left, r.top, ww, hh, None, None, st.hi, None).unwrap_or_default();
             m.wall_dc = CreateCompatibleDC(screen);
             m.buf_dc = CreateCompatibleDC(screen);
             let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: ww, biHeight: -hh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
@@ -3564,6 +4674,7 @@ fn create_desk() {
     load_positions();
     reload();
     start_watch();
+    crate::papel_din::mesa_mexeu();
     log!("mesa: janelas da mesa criadas ({} monitor(es), {} ícones)", st.mons.len(), st.items.len());
 }
 // ------------------------------------------------------------------ modo sem Explorador
@@ -3685,13 +4796,14 @@ fn pecofence_precisa_explorer(fundo: bool, explorer: HWND) -> bool {
 }
 fn tick() {
     let st = s();
+    sync_workspace_change();
     st.tick_n += 1;
     if st.tick_n % 4 == 0 && !st.mons.is_empty() {
         // papel de parede animado entrou ou saiu (a cada ~2 s). Discord (Alex, Wallpaper Engine): a janela dele some por
         // um instante (troca de papel, pausa, tela cheia) e a mesa voltava ao papel estático; sair do modo animado agora
         // pede 3 leituras seguidas sem ela (~6 s)
         static FALTAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let vivo = live_wallpaper_now();
+        let vivo = live_wallpaper_now() || crate::papel_din::mostrando();
         let faltas = if vivo { 0 } else { FALTAS.load(std::sync::atomic::Ordering::Relaxed) + 1 };
         FALTAS.store(faltas, std::sync::atomic::Ordering::Relaxed);
         if vivo || !s().live || faltas >= 3 {
@@ -3704,8 +4816,9 @@ fn tick() {
         }
         refresh_live_labels(); // com ele, a cor dos nomes acompanha o papel de parede (PR #270)
         // issue #504: um widget apareceu, sumiu ou mudou de lugar: os ícones saem de baixo dele (e voltam quando ele sai)
+        // (no meio de um arraste os widgets ainda estão andando: refazer e repintar a mesa a cada segundo dava trancos)
         let w = crate::widgets::areas();
-        if w != s().widgets_vistos && !s().items.is_empty() {
+        if w != s().widgets_vistos && !s().items.is_empty() && !crate::widgets::movendo() {
             s().widgets_vistos = w;
             arrange(false);
             redraw();
@@ -3724,7 +4837,7 @@ fn tick() {
     let fundo = fundo && !peco; // PR #293: o PecoFence coberto pede a mesa do Explorador
     FUNDO.store(fundo, Ordering::Relaxed);
     let now = unsafe { GetTickCount() };
-    if desk_exists() && now.wrapping_sub(st.last_wall_check) > 1000 {
+    if !workspace_transition_deferred() && desk_exists() && now.wrapping_sub(st.last_wall_check) > 1000 {
         // papel de parede trocado sem aviso (o Ajustes troca pelo Explorador): confere o registro
         st.last_wall_check = now;
         let key = wall_key(&read_wall());
@@ -3937,9 +5050,9 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 let _ = SHChangeNotification_Unlock(lock);
             }
             if ev & (SHCNE_ASSOCCHANGED.0 | SHCNE_UPDATEIMAGE.0) as i32 != 0 {
-                forget_icons();
-                queue_icons();
-                redraw();
+                // o Lixo cheio/vazio manda UPDATEIMAGE a cada exclusão: apagar os ícones fazia a mesa inteira sumir por um
+                // instante até eles voltarem. Os antigos ficam na tela até os novos chegarem
+                renova_icones();
             }
             reload_logo(h);
             return LRESULT(0);
@@ -3954,6 +5067,24 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
                 load_wallpapers();
             }
             return LRESULT(0);
+        }
+        WM_MS_WORKSPACE => {
+            sync_workspace_change();
+            return LRESULT(0);
+        }
+        WM_MS_DIN => {
+            if wp.0 == 1 {
+                crate::papel_din::tique_depois();
+            } else {
+                papel_din_aplicar();
+            }
+            return LRESULT(0);
+        }
+        WM_COPYDATA => {
+            // avisos do motor do papel dinâmico (o processo WacOSShell.exe --papel-motor)
+            let cd = &*(l.0 as *const COPYDATASTRUCT);
+            let t = if cd.lpData.is_null() || cd.cbData > 64 * 1024 { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(cd.lpData as *const u16, cd.cbData as usize / 2)) };
+            return LRESULT(crate::papel_din::recebido(cd.dwData, &t) as isize);
         }
         WM_MS_REBUILD => {
             // espera a tela assentar (1,2 s), só refaz se os monitores mudaram mesmo, e não no meio de um jogo
@@ -3993,12 +5124,31 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
     }
     DefWindowProcW(h, m, wp, l)
 }
+
+/// Tanto a animação para as bordas quanto o modo de minimizar do Win+D.
+pub(crate) fn desktop_shown() -> bool {
+    crate::revelar::active() || s().shown.iter().any(|&h| unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() })
+}
+
 /// Win+D sem o Explorador: minimiza as janelas dos apps; de novo, devolve
-fn show_desktop_toggle() {
+pub(crate) fn show_desktop_toggle() {
     let st = s();
     unsafe {
         if !st.shown.iter().any(|h| IsWindow(*h).as_bool() && IsIconic(*h).as_bool()) {
             st.shown.clear();
+        }
+        // issue #195: depois do Win+D, voltar a usar um app (abrir uma das minimizadas pelo Dock, ou outra) encerra o
+        // "mostrar a mesa", como no Windows. Antes o próximo Win+D devolvia as outras minimizadas em vez de mostrar a
+        // mesa, e era preciso apertar várias vezes
+        if !st.shown.is_empty() {
+            let f = GetForegroundWindow();
+            let f = if f.0.is_null() { f } else { GetAncestor(f, GA_ROOTOWNER) };
+            if !f.0.is_null() && !IsIconic(f).as_bool() && entra_no_win_d(f) {
+                st.shown.clear();
+            }
+        }
+        if st.shown.is_empty() && crate::revelar::toggle() {
+            return;
         }
         if !st.shown.is_empty() {
             // devolve de trás para a frente: a que estava na frente termina na frente
@@ -4044,22 +5194,9 @@ fn show_desktop_toggle() {
             let f = if f.0.is_null() { f } else { GetAncestor(f, GA_ROOTOWNER) };
             st.frente_antes = if !f.0.is_null() && !apps::is_shell_window(f) { f.0 as isize } else { 0 };
         }
-        let host = if st.live || live_wallpaper_now() { focus_wallpaper_desktop() } else { HWND::default() };
+        let host = if (st.live && !crate::papel_din::mostrando()) || live_wallpaper_now() { focus_wallpaper_desktop() } else { HWND::default() };
         unsafe extern "system" fn cb(h: HWND, mode: LPARAM) -> BOOL {
-            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || apps::is_shell_window(h) {
-                return TRUE;
-            }
-            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-            if (ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0) || (!GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() && ex & WS_EX_APPWINDOW.0 == 0) {
-                return TRUE;
-            }
-            // a barra do Mac tira o WS_MINIMIZEBOX da janela que enfeita: sem isto o Win+D a deixava na tela
-            let sem_botao = GetWindowLongW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 == 0 && GetPropW(h, w!("MacJanela")).is_invalid();
-            if sem_botao || GetWindowTextLengthW(h) == 0 {
-                return TRUE;
-            }
-            let c = class_of(h);
-            if is_desk_class(&c) || c == "Shell_TrayWnd" {
+            if IsIconic(h).as_bool() || !entra_no_win_d(h) {
                 return TRUE;
             }
             s().shown.push(h);
@@ -4068,12 +5205,30 @@ fn show_desktop_toggle() {
             TRUE
         }
         let mode = if host.0.is_null() { SW_MINIMIZE } else { SW_SHOWMINNOACTIVE };
+        crate::genio::pause(1200); // todas de uma vez, sem o gênio (várias animações juntas travavam com Win+D repetido)
         let _ = EnumWindows(Some(cb), LPARAM(mode.0 as isize));
     }
 }
+/// janela de app que o Win+D minimiza (visível, com barra de tarefas, botão de minimizar e título; nem do Shell nem a mesa)
+unsafe fn entra_no_win_d(h: HWND) -> bool {
+    if !IsWindowVisible(h).as_bool() || apps::is_shell_window(h) {
+        return false;
+    }
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0) || (!GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() && ex & WS_EX_APPWINDOW.0 == 0) {
+        return false;
+    }
+    // a barra do Mac tira o WS_MINIMIZEBOX da janela que enfeita: sem isto o Win+D a deixava na tela
+    let sem_botao = GetWindowLongW(h, GWL_STYLE) as u32 & WS_MINIMIZEBOX.0 == 0 && GetPropW(h, w!("MacJanela")).is_invalid();
+    if sem_botao || GetWindowTextLengthW(h) == 0 {
+        return false;
+    }
+    let c = class_of(h);
+    !(is_desk_class(&c) || c == "Shell_TrayWnd")
+}
 // ================================================================== API
 pub fn is_desk_class(cls: &str) -> bool {
-    cls == "Progman" || cls == "WorkerW" || cls == "SequoiaMesa"
+    cls == "Progman" || cls == "WorkerW" || cls == "SequoiaMesa" || crate::papel_din::e_classe(cls)
 }
 pub fn is_desk_window(h: HWND) -> bool {
     !h.0.is_null() && is_desk_class(&class_of(unsafe { GetAncestor(h, GA_ROOT) }))
@@ -4095,40 +5250,87 @@ pub fn top_color(bar_px: i32, baixo: bool) -> Option<(f32, f32, f32)> {
     if p.wall.is_invalid() || p.wall_dc.is_invalid() {
         return None;
     }
-    static CACHE: Mutex<(isize, i32, bool, (f32, f32, f32))> = Mutex::new((0, 0, false, (0.0, 0.0, 0.0)));
-    let mut c = CACHE.lock().unwrap();
-    if c.0 == p.wall.0 as isize && c.1 == bar_px && c.2 == baixo {
-        return Some(c.3);
+    let (wall_key, settled) = mon_wall_identity(p);
+    static CACHE: Mutex<Vec<(usize, i32, bool, (f32, f32, f32))>> = Mutex::new(Vec::new());
+    {
+        let mut c = CACHE.lock().unwrap();
+        if let Some(pos) = c.iter().position(|e| e.0 == wall_key && e.1 == bar_px && e.2 == baixo) {
+            let hit = c.remove(pos);
+            let res = hit.3;
+            c.push(hit);
+            return Some(res);
+        }
     }
-    unsafe {
-        let mut bm = BITMAP::default();
-        if GetObjectW(p.wall, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+    let (ww, hh) = (p.r.right - p.r.left, p.r.bottom - p.r.top);
+    let sample_u32 = |px: &[u32], bw: i32, bh: i32| -> Option<(f32, f32, f32)> {
+        if bw <= 0 || bh <= 0 || px.len() < (bw as usize).saturating_mul(bh as usize) {
             return None;
         }
-        let rows = bar_px.clamp(1, bm.bmHeight);
-        let lidas = if baixo { bm.bmHeight } else { rows };
+        let rows = bar_px.clamp(1, bh);
+        let lidas = if baixo { bh } else { rows };
         let ini = lidas - rows;
-        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: bm.bmWidth, biHeight: -lidas, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-        let mut px = vec![0u8; (bm.bmWidth * lidas * 4) as usize];
-        if GetDIBits(p.wall_dc, p.wall, 0, lidas as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) <= 0 {
-            return None;
-        }
         let (mut sr, mut sg, mut sb, mut n) = (0f64, 0f64, 0f64, 0f64);
         for y in (ini..lidas).step_by(2) {
-            for x in (0..bm.bmWidth).step_by(6) {
-                let q = ((y * bm.bmWidth + x) * 4) as usize;
-                sb += px[q] as f64;
-                sg += px[q + 1] as f64;
-                sr += px[q + 2] as f64;
+            let row = (y as usize) * (bw as usize);
+            for x in (0..bw).step_by(6) {
+                let v = px[row + x as usize];
+                sb += (v & 0xFF) as f64;
+                sg += ((v >> 8) & 0xFF) as f64;
+                sr += ((v >> 16) & 0xFF) as f64;
                 n += 1.0;
             }
         }
-        if n == 0.0 {
-            return None;
+        (n > 0.0).then(|| ((sr / n / 255.0) as f32, (sg / n / 255.0) as f32, (sb / n / 255.0) as f32))
+    };
+
+    let res = if settled {
+        p.wall_px.as_ref().and_then(|px| sample_u32(px, ww, hh))
+    } else {
+        None
+    }
+    .or_else(|| unsafe {
+        if let Some(ds) = dib_section(p.wall, ww, hh) {
+            let _ = GdiFlush();
+            let px = std::slice::from_raw_parts(ds.dsBm.bmBits as *const u32, (ww as usize).saturating_mul(hh as usize));
+            sample_u32(px, ww, hh)
+        } else {
+            let mut bm = BITMAP::default();
+            if GetObjectW(p.wall, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+                return None;
+            }
+            let rows = bar_px.clamp(1, bm.bmHeight);
+            let lidas = if baixo { bm.bmHeight } else { rows };
+            let ini = lidas - rows;
+            let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: bm.bmWidth, biHeight: -lidas, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+            let mut px = vec![0u8; (bm.bmWidth * lidas * 4) as usize];
+            if GetDIBits(p.wall_dc, p.wall, 0, lidas as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) <= 0 {
+                return None;
+            }
+            let (mut sr, mut sg, mut sb, mut n) = (0f64, 0f64, 0f64, 0f64);
+            for y in (ini..lidas).step_by(2) {
+                for x in (0..bm.bmWidth).step_by(6) {
+                    let q = ((y * bm.bmWidth + x) * 4) as usize;
+                    sb += px[q] as f64;
+                    sg += px[q + 1] as f64;
+                    sr += px[q + 2] as f64;
+                    n += 1.0;
+                }
+            }
+            (n > 0.0).then(|| ((sr / n / 255.0) as f32, (sg / n / 255.0) as f32, (sb / n / 255.0) as f32))
         }
-        let r = ((sr / n / 255.0) as f32, (sg / n / 255.0) as f32, (sb / n / 255.0) as f32);
-        *c = (p.wall.0 as isize, bar_px, baixo, r);
+    });
+
+    if let Some(r) = res {
+        if settled {
+            let mut c = CACHE.lock().unwrap();
+            c.push((wall_key, bar_px, baixo, r));
+            if c.len() > 8 {
+                c.remove(0);
+            }
+        }
         Some(r)
+    } else {
+        None
     }
 }
 pub fn pulse() {
@@ -4136,6 +5338,64 @@ pub fn pulse() {
     if now.wrapping_sub(PULSE_AT.load(Ordering::Relaxed)) >= 500 {
         PULSE_AT.store(now, Ordering::Relaxed);
         bump_pulse();
+    }
+}
+// ------------------------------------------------------------------ papel dinâmico (papel_din.rs)
+static DIN_JANELAS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// (qualquer thread) o papel dinâmico apareceu, sumiu ou trocou o quadro parado. `esperar`: só volta depois que a mesa
+/// já ficou opaca e se desenhou (o motor esconde as janelas dele logo depois; sem esperar, piscava o que está atrás)
+pub fn papel_din_mudou(esperar: bool) {
+    let c = HWND(CTL.load(Ordering::Relaxed) as *mut _);
+    if c.0.is_null() {
+        return;
+    }
+    unsafe {
+        if esperar {
+            let _ = SendMessageTimeoutW(c, WM_MS_DIN, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_NORMAL, 600, None);
+        } else {
+            let _ = PostMessageW(c, WM_MS_DIN, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+/// (qualquer thread) as janelas do papel dinâmico: entram na lista das janelas do Shell (Dock, Mission Control, Win+D)
+pub fn papel_din_janelas(v: Vec<isize>) {
+    *DIN_JANELAS.lock().unwrap() = v;
+    papel_din_mudou(false);
+}
+/// (thread da interface) o mesmo, na hora (dentro do aviso do motor, que espera a mesa ficar opaca)
+pub fn papel_din_aplicar_agora() {
+    papel_din_aplicar();
+}
+/// (qualquer thread) uma thread do papel dinâmico terminou algo: o controle confere de novo na thread da interface
+pub fn papel_din_tique() {
+    let c = HWND(CTL.load(Ordering::Relaxed) as *mut _);
+    if !c.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(c, WM_MS_DIN, WPARAM(1), LPARAM(0));
+        }
+    }
+}
+fn papel_din_aplicar() {
+    static ANTES: Global<Vec<isize>> = Global::new(Vec::new());
+    let novas = DIN_JANELAS.lock().unwrap().clone();
+    if *ANTES.get() != novas {
+        let antes = std::mem::replace(ANTES.get(), novas.clone());
+        apps::ours().retain(|h| !antes.contains(&(h.0 as isize)));
+        apps::ours().extend(novas.iter().map(|h| HWND(*h as *mut _)));
+    }
+    if !desk_exists() {
+        return;
+    }
+    // o quadro parado primeiro: quando a mesa ficar opaca ele já está nela
+    load_wallpapers();
+    let vivo = crate::papel_din::mostrando() || live_wallpaper_now();
+    set_live(vivo);
+    if !vivo {
+        for m in &s().mons {
+            unsafe {
+                let _ = UpdateWindow(m.h);
+            }
+        }
     }
 }
 pub fn wallpaper_now(path: &str) {
@@ -4169,9 +5429,11 @@ pub fn start(hi: HINSTANCE, msg_wnd: HWND) {
         SetTimer(st.ctl, 1, 500, None);
         SetTimer(st.ctl, 3, 1500, None);
     }
+    start_workspace_watch();
     log!("mesa: ajuste explorer={}, Shell registrado como shell do Windows: {}", shell::setting("explorer", "(vazio)"), if winlogon_is_ours() { "sim" } else { "não" });
     start_watchdog(); // Ctrl+Alt+Shift+F11 e Shell travado devolvem o Explorador; Shell caído também
     tick();
+    crate::papel_din::ajustes_mudaram(); // papel dinâmico escolhido: o motor liga (desligado, nada acontece)
 }
 /// o jogo fechou: a troca de tela que ficou para depois
 pub fn depois_do_jogo() {
@@ -4185,6 +5447,7 @@ pub fn depois_do_jogo() {
 }
 pub fn settings_changed() {
     let st = s();
+    crate::papel_din::ajustes_mudaram();
     log!("mesa: ajustes mudaram (explorer={})", shell::setting("explorer", "1"));
     if !st.ctl.0.is_null() {
         st.close_tries = 0;
@@ -4199,6 +5462,12 @@ pub fn settings_changed() {
         forget_icons();
         queue_icons();
         redraw();
+    }
+    // System 1: a mesa pontilhada ligou ou desligou (tema ou ajuste): o papel é montado de novo
+    static PONT_S1: AtomicI32 = AtomicI32::new(-1);
+    let pont = liquid::system1_pontilhado() as i32;
+    if PONT_S1.swap(pont, Ordering::Relaxed) != pont && primary().is_some() {
+        load_wallpapers();
     }
     // issue #48: trocou o tema: as pastas da mesa trocam junto
     let tema = if liquid::leopard() { 2 } else { liquid::on() as i32 };
@@ -4231,6 +5500,7 @@ pub fn no_explorer_on_exit() {
 }
 pub fn stop(restart_explorer: bool) {
     let st = s();
+    crate::papel_din::parar();
     restore_explorer_icons(); // os ícones do Explorador escondidos pela mesa voltam (só os marcados por ela)
     let was = standalone() || (desk_exists() && explorer_progman().0.is_null());
     if !st.ctl.0.is_null() {
@@ -4238,6 +5508,7 @@ pub fn stop(restart_explorer: bool) {
             let _ = KillTimer(st.ctl, 1);
         }
     }
+    stop_workspace_watch();
     if !restart_explorer {
         restore_min(); // caiu / fim da sessão: só o que é seguro aqui; o vigia abre o Explorador
         return;
@@ -4413,6 +5684,8 @@ pub fn watchdog(args: &[String]) -> bool {
         };
         let mut done = false;
         // Shell travado: encerra e abre ele de novo (no lugar de devolver o Explorador)
+        // o novo Shell recebe --depois-de <pid>: com o PC ocupado o antigo pode levar mais de 5 s para sair e ainda segurar
+        // o mutex de instância única; sem isso o novo saía calado e ficava sem Shell nenhum
         let restart = |why: &str, done: &mut bool| {
             vlog(why);
             let killed = TerminateProcess(proc_, 1).is_ok();
@@ -4423,7 +5696,7 @@ pub fn watchdog(args: &[String]) -> bool {
             }
             let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); // o ponteiro pode ter ficado grande
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_ok() {
+            if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_ok() {
                 vlog("Shell aberto de novo");
             } else {
                 vlog("não consegui abrir o Shell de novo; abrindo o Explorador");
@@ -4498,6 +5771,8 @@ pub fn watchdog(args: &[String]) -> bool {
             let _ = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F11.0 as u32);
             let hs = [ev, proc_];
             let mut hung_since = 0u32;
+            let mut arraste = HANDLE::default();
+            let mut arraste_desde = 0u32;
             loop {
                 r = MsgWaitForMultipleObjects(Some(&hs), false, 1000, QS_ALLINPUT);
                 if r == WAIT_OBJECT_0 || r.0 == WAIT_OBJECT_0.0 + 1 {
@@ -4518,6 +5793,25 @@ pub fn watchdog(args: &[String]) -> bool {
                     hung_since = 0;
                 }
                 last_loop = now;
+                // arraste de arquivo em andamento (até 2 min): a thread está no laço do Windows, não travada
+                if arraste.is_invalid() {
+                    arraste = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&wz(&format!("SequoiaShellArraste-{pid}")))).unwrap_or_default();
+                }
+                if !arraste.is_invalid() && WaitForSingleObject(arraste, 0) == WAIT_OBJECT_0 {
+                    if arraste_desde == 0 {
+                        arraste_desde = now;
+                    }
+                    if now.wrapping_sub(arraste_desde) < 120_000 {
+                        pulse_since = now;
+                        hung_since = 0;
+                        if !pulse.is_null() {
+                            last_pulse = std::ptr::read_volatile(pulse);
+                        }
+                        continue;
+                    }
+                } else {
+                    arraste_desde = 0;
+                }
                 // pulso parado há 20 s: a interface está presa, mesmo respondendo a mensagens
                 if pulse.is_null() {
                     if pulse_map.is_invalid() {
@@ -4596,7 +5890,7 @@ pub fn watchdog(args: &[String]) -> bool {
                     let caiu = (codigo & 0xF000_0000) == 0xC000_0000 || codigo == 3;
                     if lived > 30.0 && (caiu || (winlogon_is_ours() && GetShellWindow().0.is_null())) {
                         vlog("reiniciando o Shell após queda");
-                        if std::process::Command::new(&exe).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
+                        if std::process::Command::new(&exe).arg("--depois-de").arg(pid.to_string()).current_dir(parent(&exe)).spawn().is_err() && GetShellWindow().0.is_null() {
                             start_explorer("vigia: o Shell não reabriu");
                         }
                     } else if GetShellWindow().0.is_null() {
@@ -4609,6 +5903,74 @@ pub fn watchdog(args: &[String]) -> bool {
             let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: pulse as *mut _ });
         }
         for h in [pulse_map, proc_, ev] {
+            if !h.is_invalid() {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    true
+}
+// ---------------------------------------------------------------------------
+// Vigia da partida: o vigia da mesa só começa no fim da partida (mesa::start). Se o Shell registrado como shell do
+// Windows caísse, travasse ou desistisse antes disso (Direct2D indisponível, janelas não criadas, pânico), ninguém
+// abria o Explorador e a tela ficava preta até reiniciar o PC. Este ajudante nasce logo no começo e só cuida disso.
+fn nome_pronta(pid: u32) -> Vec<u16> {
+    wz(&format!("SequoiaShellPartidaPronta-{pid}"))
+}
+/// no começo da partida: com o Shell registrado no Winlogon e sem Explorador, abre o vigia da partida
+pub fn vigia_partida_inicia() {
+    if shell::foto() || !winlogon_is_ours() || !explorer_progman().0.is_null() {
+        return;
+    }
+    unsafe {
+        let pid = GetCurrentProcessId();
+        // o evento fica aberto até o Shell sair (o vigia o abre pelo nome)
+        let _ = CreateEventW(None, true, false, pc(&nome_pronta(pid)));
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(&exe).arg("--vigia-partida").arg(pid.to_string()).creation_flags(0x0800_0000).spawn();
+    }
+}
+/// fim da partida (o vigia da mesa já está de pé): o vigia da partida sai
+pub fn vigia_partida_pronta() {
+    unsafe {
+        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, pc(&nome_pronta(GetCurrentProcessId()))) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+/// WacOSShell.exe --vigia-partida <pid>: o Shell saiu antes de ficar pronto, ou ficou 2 min sem ficar pronto, e não há
+/// Explorador: abre o Explorador (encerrando o Shell preso) para a tela não ficar preta
+pub fn vigia_partida(args: &[String]) -> bool {
+    let Some(i) = args.iter().position(|a| a == "--vigia-partida") else { return false };
+    let pid: u32 = args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
+    unsafe {
+        let Ok(proc_) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else { return true };
+        let pronta = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, pc(&nome_pronta(pid))).unwrap_or_default();
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let log_path = format!("{}\\shell.log", parent(&exe));
+        let vlog = |t: &str| {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&log_path) {
+                let st = GetLocalTime();
+                let _ = writeln!(f, "{:02}:{:02}:{:02} vigia da partida: {t}", st.wHour, st.wMinute, st.wSecond);
+            }
+        };
+        let r = if pronta.is_invalid() { WaitForSingleObject(proc_, 120_000) } else { WaitForMultipleObjects(&[pronta, proc_], false, 120_000) };
+        let saiu = if pronta.is_invalid() { r == WAIT_OBJECT_0 } else { r.0 == WAIT_OBJECT_0.0 + 1 };
+        let pronto = !pronta.is_invalid() && r == WAIT_OBJECT_0;
+        if !pronto && GetSystemMetrics(SM_SHUTTINGDOWN) == 0 && explorer_progman().0.is_null() {
+            if saiu {
+                vlog("o Shell saiu antes de terminar a partida; abrindo o Explorador");
+            } else {
+                vlog("o Shell não terminou a partida em 2 min; encerrando e abrindo o Explorador");
+                let _ = TerminateProcess(proc_, 1);
+                WaitForSingleObject(proc_, 5000);
+            }
+            start_explorer("vigia da partida");
+        }
+        for h in [pronta, proc_] {
             if !h.is_invalid() {
                 let _ = CloseHandle(h);
             }
@@ -4712,10 +6074,35 @@ pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
         return papel_do_windows(key);
     }
     let tela = p.r;
-    if *key == p.wall.0 as usize {
+    let (identity, settled) = mon_wall_identity(p);
+    if *key == identity {
         return Some((tela, None));
     }
+    let (ww, hh) = (tela.right - tela.left, tela.bottom - tela.top);
+    let need_u32 = (ww.max(0) as usize).saturating_mul(hh.max(0) as usize);
+    if settled {
+        if let Some(src) = p.wall_px.as_ref().filter(|v| v.len() == need_u32) {
+            let mut px = vec![0u8; need_u32 * 4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, px.as_mut_ptr(), need_u32 * 4);
+            }
+            *key = identity;
+            return Some((tela, Some((ww, hh, px))));
+        }
+    }
     unsafe {
+        if let Some(ds) = dib_section(p.wall, ww, hh) {
+            let _ = GdiFlush();
+            let mut px = vec![0u8; need_u32 * 4];
+            std::ptr::copy_nonoverlapping(ds.dsBm.bmBits as *const u8, px.as_mut_ptr(), need_u32 * 4);
+            if !settled {
+                for a in px.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
+            }
+            *key = identity;
+            return Some((tela, Some((ww, hh, px))));
+        }
         let mut bm = BITMAP::default();
         if GetObjectW(p.wall, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
             return None;
@@ -4728,7 +6115,7 @@ pub fn papel(key: &mut usize) -> Option<(RECT, Option<(i32, i32, Vec<u8>)>)> {
         for a in px.iter_mut().skip(3).step_by(4) {
             *a = 255; // o papel de parede é sempre opaco
         }
-        *key = p.wall.0 as usize;
+        *key = identity;
         Some((tela, Some((bm.bmWidth, bm.bmHeight, px))))
     }
 }

@@ -63,12 +63,24 @@ pub fn foto_do_app(i: &mut Info, mdc: HDC, wr: &RECT, ww: i32, hh: i32) -> bool 
         let ok = PrintWindow(h, mdc, PRINT_WINDOW_FLAGS(2)).as_bool();
         if esconde {
             let _ = SetWindowPos(i.overlay, None, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if !faixa_no_topo(i) {
+                let _ = SetWindowPos(i.overlay, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         ok
     }
 }
 fn dist3(a: u32, b: u32) -> i32 {
     ((a & 255) as i32 - (b & 255) as i32).abs() + (((a >> 8) & 255) as i32 - ((b >> 8) & 255) as i32).abs() + (((a >> 16) & 255) as i32 - ((b >> 16) & 255) as i32).abs()
+}
+/// altura da barra do app quando ela acaba entre 20 e 30 pt: a primeira linha em que quase toda a largura muda de cor
+/// logo depois de uma linha vazia (a borda do conteúdo). O Discord tem 26 pt, e a medida pela cor da tela não desce de 30:
+/// o ícone da lista de servidores entrava na conta e a janela recusava os botões do Mac. O limite de 16 pega a borda
+/// também na janela inativa, quando ela quase some
+fn pe_da_barra(at: &dyn Fn(i32, i32) -> u32, bg: u32, x0: i32, x1: i32, y0: i32, hh: i32, sc: f32) -> Option<i32> {
+    let tinta = |y: i32| (x0..x1).filter(|&x| dist3(at(x, y), bg) > 16).count() as i32;
+    let (de, ate) = (y0 + (20.0 * sc) as i32, hh.min(y0 + (30.0 * sc) as i32));
+    (de.max(1)..ate).find(|&y| tinta(y) * 10 >= (x1 - x0) * 8 && tinta(y - 1) <= 2).map(|y| y - y0)
 }
 pub fn medir_barra(i: &mut Info) {
     let h = i.owner;
@@ -153,7 +165,9 @@ pub fn medir_barra(i: &mut Info) {
             }
             if drawn {
                 done = true;
-                medir_desenho(i, &px, ww, hh, &at, bg, x0, x1, y0, ya, yb, hb, bh, sc);
+                let pe = if G_LP_SLOT.load(Ordering::SeqCst) == 0 { pe_da_barra(&at, bg, x0, x1, y0, hh, sc) } else { None };
+                let (bh, yb) = pe.map_or((bh, yb), |p| (p, y0 + p - (3.0 * sc) as i32));
+                medir_desenho(i, &px, ww, hh, &at, bg, x0, x1, y0, ya, yb, pe, bh, sc);
             }
         }
     }
@@ -166,9 +180,82 @@ pub fn medir_barra(i: &mut Info) {
     }
     i.remedir = false;
 }
+// Com uma só linha de ferramentas, o renderizador começa ao lado da coluna de abas.
+// A moldura invisível de uma janela maximizada não entra nas distâncias.
+fn largura_coluna(f: RECT, r: RECT, sc: f32) -> Option<u8> {
+    if r.right <= r.left || r.bottom <= r.top || f.right <= f.left || f.bottom <= f.top || sc <= 0.0 {
+        return None;
+    }
+    let dx = (r.left - f.left) as f32 / sc;
+    let dy = (r.top - f.top) as f32 / sc;
+    // 78 pt é o espaço normal do Chrome. Arredondar para baixo mantém o clique dentro da coluna.
+    Some(if (36.0..78.0).contains(&dx) && (30.0..=62.0).contains(&dy) { dx.floor() as u8 } else { 0 })
+}
+
+// Reduz de imediato. Uma foto vazia durante a troca de aba não alarga a faixa.
+fn atualizar_coluna(atual: u8, saindo: bool, medida: Option<u8>) -> (u8, bool) {
+    match medida {
+        Some(0) if atual != 0 && !saindo => (atual, true),
+        Some(w) => (w, false),
+        None => (atual, false),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i32) -> u32, bg: u32, x0: i32, x1: i32, y0: i32, ya: i32, yb: i32, _hb: i32, bh: i32, sc: f32) {
+fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i32) -> u32, bg: u32, x0: i32, x1: i32, y0: i32, ya: i32, yb: i32, pe: Option<i32>, bh: i32, sc: f32) {
     let h = i.owner;
+    let coluna_antes = i.coluna_pt;
+    let chrome = i.filho && i.cromo && !lights_right(i) && exe_name() == "chrome.exe" && chrome_da_google();
+    let render = if chrome || (gancho_vivo() && i.filho) {
+        filha_classe(h, "Chrome_RenderWidgetHostHWND").map(|c| win_rect(c))
+    } else {
+        None
+    };
+    if chrome {
+        let medida = render.and_then(|r| largura_coluna(frame_rect(h), r, sc));
+        (i.coluna_pt, i.coluna_saindo) = atualizar_coluna(i.coluna_pt, i.coluna_saindo, medida);
+        i.remedir |= i.coluna_saindo;
+    } else {
+        i.coluna_pt = 0;
+        i.coluna_saindo = false;
+    }
+    let mudou_coluna = coluna_antes != i.coluna_pt;
+    if mudou_coluna {
+        i.cores_ok = [false; 4];
+        i.cores_titulo.clear();
+    }
+    // abas verticais (Chrome/Edge com o gancho): o conteúdo (Chrome_RenderWidgetHostHWND) começa depois da barra
+    // lateral e logo abaixo da linha das ferramentas; nas abas horizontais ele começa na borda esquerda do quadro.
+    // É a geometria da filha, sem depender de cor nenhuma (a aba ativa horizontal tem a cor das ferramentas e uma
+    // medida só pela foto confundia as duas). Só vale repetido numa segunda foto, como a recusa (issue #497): a
+    // filha no meio de um redimensionamento não vira o modo. Barra lateral recolhida (estreita demais) não entra:
+    // a faixa dos botões passaria dela e a cor única não serviria dos dois lados.
+    if gancho_vivo() && i.filho {
+        let f = frame_rect(h);
+        let (mut cand, mut vx) = (false, 0);
+        if let Some(r) = render.filter(|r| r.right > r.left && r.bottom > r.top) {
+            let (dx, dy) = (r.left - f.left, r.top - f.top);
+            if dx >= (100.0 * sc) as i32 && dx <= (640.0 * sc) as i32 && dy >= bh - (10.0 * sc) as i32 && dy <= bh + (20.0 * sc) as i32 {
+                cand = true;
+                vx = dx;
+            }
+        }
+        if cand == i.vert {
+            i.vert_pend_n = 0;
+            if cand {
+                i.vert_x = vx;
+            }
+        } else {
+            i.vert_pend_n = i.vert_pend_n.saturating_add(1);
+            i.remedir = true; // confere na próxima foto
+            if i.vert_pend_n >= 2 {
+                i.vert_pend_n = 0;
+                i.vert = cand;
+                i.vert_x = if cand { vx } else { 0 };
+                conta(h, if cand { "abas verticais: faixa da esquerda na cor da barra lateral" } else { "abas horizontais de novo" });
+            }
+        }
+    }
     let mut pr = 0.0f32;
     if i.sem_botoes_dir {
         i.patch_r = 0.0;
@@ -228,11 +315,21 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
                         want += 1;
                     }
                     let rf_ = if i.bar_cor != 0 { i.bar_cor } else { i.bar_h };
-                    let nb = if rf_ >= (48.0 * sc) as i32 || (rf_ / 2 - cc).abs() > (4.0 * sc) as i32 { want } else { 0 };
+                    // o pé da barra medido pela borda do conteúdo (Discord de 26 pt, VS Code novo; PR #20) vale mais que o centro dos botões
+                    let nb = if let Some(p) = pe {
+                        p
+                    } else if rf_ >= (48.0 * sc) as i32 || (rf_ / 2 - cc).abs() > (4.0 * sc) as i32 {
+                        want
+                    } else {
+                        0
+                    };
                     if nb != i.bar_glyph {
                         i.bar_glyph = nb;
                         if nb != 0 {
                             i.bar_h = nb;
+                            // esta medida usou outra altura: repete já com a certa. O Spotify parado no outro monitor ficava
+                            // recusado até ser ativado (PR #20)
+                            i.remedir |= nb != bh;
                         }
                         place_overlay(i);
                     }
@@ -268,11 +365,51 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         };
         let lx = x0 + (patch_left(i) * sc) as i32 + 4;
         let xr = x1 - ((patch_r(i) + 4.0) * sc) as i32;
-        let esq = comum_em(lx, lx + (24.0 * sc) as i32);
-        let dir = comum_em(xr - (30.0 * sc) as i32, xr);
+        // com o gancho, logo depois da faixa fica o ˅ (Edge: fundo próprio 282828) ou a 1ª aba (333333): a cor da
+        // faixa é o fundo da linha das abas (bg, a cor mais comum da foto), não a do botão nem a da aba. À direita o
+        // Edge nem desenha o vazio (preto puro): idem
+        // abas verticais: a faixa da esquerda fica sobre o cabeçalho da barra lateral; a cor dela é a mais comum da
+        // linha do topo dentro da barra lateral, depois da faixa (o bg da foto é o fundo das ferramentas, mais
+        // largo, e a faixa saía um retângulo dessa cor em volta dos botões)
+        // fundo da linha das abas: a linha do topo (2 pt), logo depois da faixa da esquerda, acima dos cartões das
+        // abas e do ˅. A cor mais comum da foto / o fundo da linha a 5 pt pegava a aba ativa (333333 no Edge, a cor
+        // das ferramentas) porque o vazio preto ficava fora da conta e a aba dominava o trecho; o fundo de verdade
+        // é o escuro em volta do ˅ e da aba (161616 na janela real do Edge, 14/12/2026). As duas faixas e o vazio
+        // pintado levam essa cor
+        let faixa = if gancho_vivo() && !i.vert && i.coluna_pt == 0 {
+            let yy2 = (y0 + (2.0 * sc) as i32).clamp(0, hh - 1);
+            let a = (x0 + (patch_left(i) * sc) as i32 + 1).clamp(0, ww - 1);
+            let b = (a + (40.0 * sc) as i32).clamp(0, ww - 1);
+            let v: Vec<u32> = (a..b)
+                .map(|x| px[(yy2 * ww + x) as usize] & 0xFFFFFF)
+                .filter(|&c| c != 0)
+                .collect();
+            mais_comum(&v)
+        } else {
+            None
+        };
+        let esq = if i.coluna_pt != 0 {
+            cor_coluna(at, x0, y0, ww, hh, sc)
+        } else if i.vert && i.vert_x > (patch_left(i) * sc) as i32 + (28.0 * sc) as i32 {
+            comum_em(lx, x0 + i.vert_x - 4).or(if bg != 0 { Some(bg) } else { None })
+        } else if faixa.is_some() {
+            faixa
+        } else if gancho_vivo() && bg != 0 {
+            Some(bg)
+        } else {
+            comum_em(lx, lx + (24.0 * sc) as i32)
+        };
+        let dir = if faixa.is_some() {
+            faixa
+        } else {
+            match comum_em(xr - (30.0 * sc) as i32, xr) {
+                Some(0) if bg != 0 => Some(bg),
+                d => d,
+            }
+        };
         // o lado à mostra fica com a leitura da tela (sample_bar), que é a cor de agora
-        let (ve, vd) = pontos_a_mostra(i);
-        let lc = if ve { i.left_color } else { esq.map(bgr_to_cor).unwrap_or(i.left_color) };
+        let (ve, vd) = if i.phoenix { (false, false) } else { pontos_a_mostra(i) };
+        let lc = if ve && !mudou_coluna { i.left_color } else { esq.map(bgr_to_cor).unwrap_or(i.left_color) };
         let rc = if vd { i.right_color } else { dir.map(bgr_to_cor).unwrap_or(i.right_color) };
         if lc != i.left_color || rc != i.right_color {
             i.left_color = lc;
@@ -284,6 +421,7 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     // (3) sem o gancho (a barra é a página do app): o grupo de ícones que começa debaixo dos botões do Mac e termina num
     // vão de 24 pt anda para depois deles, se lá estiver vazio
     let (old_w, old_dst, old_src) = (i.chunk_w, i.chunk_dst, i.chunk_src);
+    let old_vazio = [i.vazio_x0, i.vazio_x1];
     let old_seta = [i.seta_x, i.seta_y, i.seta_w, i.seta_h];
     let old_gr = [i.gr_w, i.gr_src];
     // com o mouse num grupo copiado (o ⤢ e o ▭ do Claude na borda direita, as setas do Discord) a foto é refeita só
@@ -291,16 +429,27 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     // desenho medido, a cópia andava, o mouse saía do botão e ela voltava: indo de um lado para o outro (05/12)
     // (vale com o ponteiro em qualquer ponto da barra, e logo depois de sair dela: o app ainda mostra o realce na foto
     // seguinte e a medida mudava do mesmo jeito; mede de novo quando o ponteiro estiver fora)
-    let congelado = i.sobre != 0 || i.recap_on || ponteiro_na_barra(i);
+    let congelado = !mudou_coluna && (i.sobre != 0 || i.recap_on || ponteiro_na_barra(i));
+    if mudou_coluna {
+        i.sobre = 0;
+        i.seta_w = 0;
+        i.seta_h = 0;
+        i.recusa_n = 0;
+        i.recusa_trocas = 0;
+        i.recusa_pausa_ate = 0;
+    }
     let geo_antes = (i.chunk_w, i.chunk_dst, i.chunk_src, i.chunk_top, i.chunk_h, i.seta_x, i.seta_y, i.seta_w, i.seta_h, i.gr_w, i.gr_src, i.gr_top, i.gr_h);
     i.gr_w = 0;
     i.chunk_w = 0;
     // sem os três botões do app medidos, a faixa da direita cobriria uma largura chutada: também recusa
-    let mut recusa = !i.sem_botoes_dir && i.patch_r <= 0.0;
+    let mut recusa = !i.sem_botoes_dir && pr <= 0.0;
     let mut porque: i32 = if recusa { 1 } else { 0 }; // 1 botões do app não medidos, 2 desenho do app debaixo dos botões do Mac
-    if gancho_vivo() {
-        medir_seta(i, at, &dist3, bg, x0, x1, y0, ya, yb, sc);
-    } else if !i.sem_botoes_dir {
+    let abas_reservadas = gancho_vivo() && !unsafe { GetPropW(h, w!("MacJanelaAbas")) }.is_invalid();
+    if abas_reservadas || i.coluna_pt != 0 {
+        if i.coluna_pt == 0 && !semaforos_direita() {
+            medir_seta(i, at, &dist3, bg, x0, x1, y0, ya, yb, sc);
+        }
+    } else if !i.sem_botoes_dir && !semaforos_direita() {
         // só numa faixa de ±10 pt em volta do centro dos botões
         let cy = y0 + (lights_y(i, bh as f32 / sc) * sc) as i32;
         let (ba, bb) = (ya.max(cy - (10.0 * sc) as i32), yb.min(cy + (10.0 * sc) as i32));
@@ -471,7 +620,8 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
             y += 1;
         }
         // (5) o grupo do app logo antes dos botões do Windows vai para a borda direita (só com a faixa filha)
-        if i.filho && i.cromo && i.patch_r > 0.0 {
+        // (com semaforos_direita os botões do Mac ocupam essa borda: o grupo fica onde está, coberto)
+        if i.filho && i.cromo && i.patch_r > 0.0 && !semaforos_direita() {
             let pr0 = x1 - (i.patch_r * sc) as i32;
             let need = (24.0 * sc) as i32;
             let mut e1 = -1;
@@ -517,34 +667,62 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
                 }
             }
         }
-        // fora do Chromium os botões ficam sempre à esquerda como no Mac (pedido do usuário, 05/12: nunca à direita),
-        // com o que o app desenha ali (ícone e título do WhatsApp) levado para depois deles; quando não há como levar,
-        // a faixa da esquerda cobre o que estiver por baixo em vez de a janela ficar sem os botões do Mac
-        if !i.cromo && !recusa {
-            if i.direita {
-                i.direita = false;
-                place_overlay(i);
-            }
-            if sobra && !i.sobra_avisada {
-                conta(h, "o que está à esquerda não anda: coberto pelos botões");
-            }
-            i.sobra_avisada = sobra;
-            sobra = false;
-        }
         if sobra && !recusa {
             recusa = true;
             porque = 2 | px1.min(4095) << 4 | py1.min(4095) << 16 | if i.chunk_w != 0 { 1 << 30 } else { 0 }; // e onde
         }
-        // o resto pequeno fica atrás da faixa da esquerda, que já pinta a cor da barra ali
-        if cobre && !recusa && !i.sobra_avisada {
-            conta(h, "o que está à esquerda não anda: coberto pelos botões");
-            i.sobra_avisada = true;
+        if cobre && !recusa {
+            // No Word, o resto pode ser um comando do Acesso Rápido (como Salvar Automaticamente).
+            if class_name(h) == "OpusApp" && exe_name() == "winword.exe" {
+                recusa = true;
+                porque = 2 | px1.min(4095) << 4 | py1.min(4095) << 16;
+            } else if !i.sobra_avisada {
+                conta(h, "o que está à esquerda não anda: coberto pelos botões");
+                i.sobra_avisada = true;
+            }
         }
     }
+    // Edge: o vazio da linha das abas (entre o "+" e a faixa da direita) ele não desenha: na foto é preto puro de
+    // ponta a ponta da linha, e na tela fica um retângulo preto no meio da barra (medido na janela real,
+    // 14/12/2026: vazio de 384 a 705 numa janela de 866, fundo 333333). A faixa pinta o fundo da linha por cima
+    // (paint_conteudo + região). Só colunas pretas em toda a altura da linha, e só com o fundo conhecido: um tema
+    // de fundo preto puro não tem vazio para pintar. O fundo aqui é a cor da faixa (left_color), não o bg da foto:
+    // numa janela larga o vazio preto é a cor mais comum da foto e o bg sai 0. No Chrome ele desenha o fundo e
+    // não há vazio nenhum.
+    if i.filho && eh_edge() && gancho_vivo() && i.left_color != 0 && !i.vert {
+        let za = x0 + (patch_left(i) * sc) as i32;
+        let zb = x1 - (patch_r(i) * sc) as i32;
+        let (mut bx0, mut bx1, mut run) = (0, 0, za);
+        let mut x = za;
+        while x <= zb {
+            let vazio = x < zb && (ya..yb).all(|y| at(x, y) == 0);
+            if !vazio {
+                if x - run > bx1 - bx0 {
+                    bx0 = run;
+                    bx1 = x;
+                }
+                run = x + 1;
+            }
+            x += 1;
+        }
+        if bx1 - bx0 >= (24.0 * sc) as i32 {
+            i.vazio_x0 = bx0 - x0 + 1;
+            i.vazio_x1 = bx1 - x0;
+        } else {
+            i.vazio_x0 = 0;
+            i.vazio_x1 = 0;
+        }
+    } else {
+        i.vazio_x0 = 0;
+        i.vazio_x1 = 0;
+    }
     if congelado {
+        (i.vazio_x0, i.vazio_x1) = (old_vazio[0], old_vazio[1]);
         (i.chunk_w, i.chunk_dst, i.chunk_src, i.chunk_top, i.chunk_h, i.seta_x, i.seta_y, i.seta_w, i.seta_h, i.gr_w, i.gr_src, i.gr_top, i.gr_h) = geo_antes;
-        recusa = i.recusa;
-        porque = unsafe { GetPropW(h, w!("MacJanelaRecusa")).0 as i32 };
+        if i.recusa {
+            recusa = true;
+            porque = unsafe { GetPropW(h, w!("MacJanelaRecusa")).0 as i32 };
+        }
     }
     let mut img_mudou = false;
     if i.filho {
@@ -588,7 +766,7 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         img_mudou |= copia(&mut i.img_seta, x0 + i.seta_x, y0 + i.seta_y, i.seta_w, i.seta_h);
         img_mudou |= copia(&mut i.img_grupo_r, x0 + i.gr_src, y0 + i.gr_top, i.gr_w, i.gr_h);
     }
-    if gancho_vivo() {
+    if abas_reservadas {
         recusa = false; // Chrome com o gancho: o espaço é aberto pelo próprio Chrome
         porque = 0;
     }
@@ -606,7 +784,7 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     }
     // (a 1ª medida depois de mudar de tamanho também confere: o Claude no meio da troca de layout recusava por 6 s; só a
     // 1ª medida de uma janela recém-pega vale direto)
-    if (i.layout_at != 0 || i.medida_feita) && recusa != i.recusa {
+    if !mudou_coluna && (i.layout_at != 0 || i.medida_feita) && recusa != i.recusa {
         if i.recusa_trocas >= 4 {
             recusa = true;
             if i.recusa_pausa_ate == 0 {
@@ -641,7 +819,10 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
     if i.chunk_w != old_w || i.chunk_dst != old_dst || i.chunk_src != old_src || [i.seta_x, i.seta_y, i.seta_w, i.seta_h] != old_seta || [i.gr_w, i.gr_src] != old_gr {
         i.n_geo += 1;
     }
-    if i.chunk_w != old_w || i.chunk_dst != old_dst || i.chunk_src != old_src || [i.seta_x, i.seta_y, i.seta_w, i.seta_h] != old_seta || mudou_recusa || img_mudou || [i.gr_w, i.gr_src] != old_gr {
+    if [i.vazio_x0, i.vazio_x1] != old_vazio {
+        conta(h, &format!("vazio das abas {}-{}", i.vazio_x0, i.vazio_x1));
+    }
+    if i.chunk_w != old_w || i.chunk_dst != old_dst || i.chunk_src != old_src || [i.seta_x, i.seta_y, i.seta_w, i.seta_h] != old_seta || mudou_coluna || mudou_recusa || img_mudou || [i.gr_w, i.gr_src] != old_gr || [i.vazio_x0, i.vazio_x1] != old_vazio {
         place_overlay(i);
     }
 }
@@ -656,7 +837,11 @@ struct GanchoChromium {
     func: u32,
     sig: [u8; 16],
 }
-const G_GANCHOS: [GanchoChromium; 3] = [
+const G_GANCHOS: [GanchoChromium; 17] = [
+    // Helium 0.23.3.1 (Chromium 159.0.8154.107, x64): a mesma assinatura e o mesmo slot da 0.23.1.1.
+    GanchoChromium { dll: "chrome.dll", vt: 0x1013d150, slot: 123, func: 0x34e4530, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Helium 0.23.1.1 (Chromium 159.0.8154.58), informado no PR #347.
+    GanchoChromium { dll: "chrome.dll", vt: 0x10144848, slot: 123, func: 0x34af9c0, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 157.0.8103.79 (chrome.dll.pdb 57DD8BAFFD89996F4C4C44205044422E1): vftable 0x100845a0, slot 123
     GanchoChromium { dll: "chrome.dll", vt: 0x100845a0, slot: 123, func: 0x371cb40, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
     // Chrome 158.0.8127.37, medido sem o .pdb (27/11/2026): a única função do chrome.dll com os 16 bytes da 157 está em
@@ -667,15 +852,61 @@ const G_GANCHOS: [GanchoChromium; 3] = [
     // como a 158.0.8127.37 no arquivo do disco: uma única função com os 16 bytes (0x363ce60) e um único ponteiro para
     // ela (0x1054c218), precedido de 123 ponteiros de código: slot 123 da tabela que começa em 0x1054be40
     GanchoChromium { dll: "chrome.dll", vt: 0x1054be40, slot: 123, func: 0x363ce60, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Brave 158.1.100.62 (chrome.dll de 02/12/2026, medido no arquivo do disco): uma única função com os 16 bytes
+    // (0x3d49b00) mas DUAS tabelas apontam para ela no slot 123 (a da classe base e a da derivada do Brave, 123 ponteiros
+    // de código antes de cada uma): 0x1197ba50 e 0x1197bef0. Sem saber qual das duas o Brave instancia, as duas são trocadas
+    GanchoChromium { dll: "chrome.dll", vt: 0x1197ba50, slot: 123, func: 0x3d49b00, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    GanchoChromium { dll: "chrome.dll", vt: 0x1197bef0, slot: 123, func: 0x3d49b00, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Brave 159.1.101.63 (chrome.dll de 08/12/2026, medido no arquivo do disco como o 158.1.100.62): uma única função com os 16
+    // bytes (0x3d8a980) e duas tabelas apontando para ela no slot 123 (123 ponteiros de código antes de cada uma): 0x11bf0ff8
+    // e 0x11bf1498. Sem a linha os botões do Mac cobriam a 1ª aba do Brave
+    GanchoChromium { dll: "chrome.dll", vt: 0x11bf0ff8, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    GanchoChromium { dll: "chrome.dll", vt: 0x11bf1498, slot: 123, func: 0x3d8a980, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Edge 158.0.4370.61 (msedge.dll, medido no arquivo do disco e confirmado ao vivo): o prólogo do Edge (push rsi/rdi/rbx)
+    // difere do Chrome, então a assinatura é outra. A função vizinha 0x2604520 tem o mesmo desenho mas o Edge NÃO a chama
+    // (testado com um desvio em cada tabela candidata e a janela redimensionada: só 0x2604420 foi chamada), slot 159
+    GanchoChromium { dll: "msedge.dll", vt: 0x125c61b8, slot: 159, func: 0x2604420, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x0f, 0x57, 0xc0] },
+    // Chrome 159.0.8154.58 (14/12/2026), medido como as anteriores no arquivo do disco: uma única função com os
+    // 16 bytes (0x376a880) e um único ponteiro para ela (0x108871c8), precedido de 123 ponteiros de código: slot 123
+    // da tabela de 144 entradas que começa em 0x10886df0
+    GanchoChromium { dll: "chrome.dll", vt: 0x10886df0, slot: 123, func: 0x376a880, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Chrome 159.0.8154.112 (18/12/2026, o do PC: sem a linha os botões do Mac e o ˅ da busca de abas cobriam o grupo da
+    // 1ª aba), medido como a 159.0.8154.58 no arquivo do disco: uma única função com os 16 bytes (0x36e8340) e um único
+    // ponteiro para ela (0x108ad200), precedido de 123 ponteiros de código: slot 123 da tabela de 144 entradas em 0x108ace28
+    GanchoChromium { dll: "chrome.dll", vt: 0x108ace28, slot: 123, func: 0x36e8340, sig: [0x48, 0x89, 0xd0, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42, 0x20, 0x0f, 0x11, 0x42, 0x10, 0x0f, 0x10] },
+    // Edge 159.0.4402.55 (14/12/2026): o msedge.dll não tem a função com os 16 bytes do Chrome (0 ocorrências). A
+    // família do BrowserFrameView tem várias tabelas de ~183 entradas quase iguais (206/219 iguais entre a primeira
+    // e a segunda abaixo); na ranhura 159 de todas fica uma função que zera os parâmetros. Na primeira (a derivada,
+    // 0x1085d40) ela zera e chama a da base (0x1085e70), que copia a área do cliente visual de [rcx+0x3e8] como a
+    // do Chrome; as outras duas tabelas apontam direto para a da base. A derivada vem primeiro: é a que a janela do
+    // Edge usa (medido no Edge 158.0.4370.45, tabelas de 220 entradas, 209 iguais, mesma ranhura e mesmos 16 bytes
+    // nas duas funções). A faixa já é cortada em região só nos cantos (PR #263), então o Edge desenha as abas dele
+    // no meio da linha, ao vivo, como no Chrome.
+    GanchoChromium { dll: "msedge.dll", vt: 0x12395608, slot: 159, func: 0x1085d40, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x0f, 0x57, 0xc0] },
+    GanchoChromium { dll: "msedge.dll", vt: 0x12394a88, slot: 159, func: 0x1085e70, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42] },
+    GanchoChromium { dll: "msedge.dll", vt: 0x12395048, slot: 159, func: 0x1085e70, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd6, 0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x42] },
+    // Thorium 158.0.8127.41 (chrome.dll, medido no arquivo do disco): compilado com AVX, então a mesma função tem os bytes VEX
+    // (vxorps/vmovups) e não casa com a assinatura do Chrome. Achada pelas strings "BrowserFrameViewWin::*" -> vftable
+    // 0x10f50430 (Layout no slot 23, OnPaint no 89, como nos outros) e o slot 123 tem o corpo igual ao do Helium
+    GanchoChromium { dll: "chrome.dll", vt: 0x10f50430, slot: 123, func: 0x3a8a780, sig: [0x48, 0x89, 0xd0, 0xc5, 0xf8, 0x57, 0xc0, 0xc5, 0xfc, 0x11, 0x42, 0x10, 0xc5, 0xf8, 0x10, 0x81] },
+    // NAVER Whale 5.41.429.8 (whale.dll): a vftable tem 156 virtuais a mais na frente (Layout 179, OnPaint 245), então o
+    // slot esperado 123+156 = 279, mas o 279 é uma função de 3 bytes: o slot 280 tem o prólogo do Edge (xmm6-9 salvos) e
+    // foi conferido ao vivo (gancho no slot 280, faixa à esquerda, aba ao lado). O Slimjet (classe Slimjet64_WidgetWin_1,
+    // sem faixa do WacOS) não entra: nada cobre a aba lá
+    GanchoChromium { dll: "whale.dll", vt: 0x1089c968, slot: 280, func: 0x9558020, sig: [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0x44, 0x0f, 0x29, 0x4c, 0x24, 0x50, 0x44, 0x0f, 0x29] },
 ];
+/// o segundo ponteiro trocado (versões com duas tabelas apontando para a mesma função, como o Brave)
+static G_LP_SLOT2: AtomicIsize = AtomicIsize::new(0);
 /// o Chrome já chamou a função trocada (o gancho funciona de verdade nesta versão): só então a faixa deixa de recusar
 /// e a medida das abas passa a valer. Se a linha da tabela apontasse para uma função que o Chrome não usa, a faixa
 /// cobriria a 1ª aba sem recusar (as regressões da build-63)
 pub static G_LP_CHAMADO: AtomicBool = AtomicBool::new(false);
+pub static G_LP_H5: AtomicU32 = AtomicU32::new(0);
+pub static G_LP_H9: AtomicU32 = AtomicU32::new(0);
 pub fn gancho_vivo() -> bool {
     G_LP_SLOT.load(Ordering::SeqCst) != 0 && G_LP_CHAMADO.load(Ordering::SeqCst)
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type LayoutParamsFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 #[cfg(target_arch = "x86")]
 type LayoutParamsFn = unsafe extern "fastcall" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -687,6 +918,11 @@ unsafe fn layout_params_corpo(self_: *mut core::ffi::c_void, out: *mut core::ffi
     let r = orig(self_, out);
     G_LP_CHAMADO.store(true, Ordering::SeqCst);
     let need = lead_w_get();
+    if !out.is_null() {
+        let p = out as *const f32;
+        G_LP_H5.store((*p.add(5)).to_bits(), Ordering::SeqCst);
+        G_LP_H9.store((*p.add(9)).to_bits(), Ordering::SeqCst);
+    }
     if !out.is_null() && need > 0.0 {
         let p = out as *mut f32;
         if *p.add(4) < need {
@@ -701,7 +937,7 @@ unsafe fn layout_params_corpo(self_: *mut core::ffi::c_void, out: *mut core::ffi
     }
     r
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe extern "system" fn layout_params_hook(self_: *mut core::ffi::c_void, out: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
     layout_params_corpo(self_, out)
 }
@@ -718,14 +954,17 @@ pub fn gancho_abas(on: bool) -> bool {
     unsafe {
         let slot = G_LP_SLOT.load(Ordering::SeqCst) as *mut usize;
         if !on {
-            if !slot.is_null() && *slot == layout_params_hook as *const () as usize {
-                let mut old = PAGE_PROTECTION_FLAGS(0);
-                if VirtualProtect(slot as *const _, std::mem::size_of::<usize>(), PAGE_READWRITE, &mut old).is_ok() {
-                    std::ptr::write_volatile(slot, G_LP_ORIG.load(Ordering::SeqCst) as usize);
-                    let _ = VirtualProtect(slot as *const _, std::mem::size_of::<usize>(), old, &mut old);
+            for s in [slot, G_LP_SLOT2.load(Ordering::SeqCst) as *mut usize] {
+                if !s.is_null() && *s == layout_params_hook as *const () as usize {
+                    let mut old = PAGE_PROTECTION_FLAGS(0);
+                    if VirtualProtect(s as *const _, std::mem::size_of::<usize>(), PAGE_READWRITE, &mut old).is_ok() {
+                        std::ptr::write_volatile(s, G_LP_ORIG.load(Ordering::SeqCst) as usize);
+                        let _ = VirtualProtect(s as *const _, std::mem::size_of::<usize>(), old, &mut old);
+                    }
                 }
             }
             G_LP_SLOT.store(0, Ordering::SeqCst);
+            G_LP_SLOT2.store(0, Ordering::SeqCst);
             return false;
         }
         if !slot.is_null() {
@@ -749,6 +988,9 @@ pub fn gancho_abas(on: bool) -> bool {
             if *slot != func as usize || std::slice::from_raw_parts(func, 16) != e.sig {
                 continue; // outra versão: não mexe
             }
+            if G_LP_SLOT.load(Ordering::SeqCst) != 0 && G_LP_ORIG.load(Ordering::SeqCst) != func as isize {
+                continue; // já trocou a 1ª (Edge 159: a derivada); só outra tabela da MESMA função entra (Brave)
+            }
             let mut old = PAGE_PROTECTION_FLAGS(0);
             if VirtualProtect(slot as *const _, std::mem::size_of::<usize>(), PAGE_READWRITE, &mut old).is_err() {
                 continue;
@@ -756,7 +998,13 @@ pub fn gancho_abas(on: bool) -> bool {
             G_LP_ORIG.store(func as isize, Ordering::SeqCst);
             std::ptr::write_volatile(slot, layout_params_hook as *const () as usize);
             let _ = VirtualProtect(slot as *const _, std::mem::size_of::<usize>(), old, &mut old);
-            G_LP_SLOT.store(slot as isize, Ordering::SeqCst);
+            if G_LP_SLOT.load(Ordering::SeqCst) == 0 {
+                G_LP_SLOT.store(slot as isize, Ordering::SeqCst);
+            } else {
+                G_LP_SLOT2.store(slot as isize, Ordering::SeqCst); // a 2ª tabela da mesma função (Brave)
+            }
+        }
+        if G_LP_SLOT.load(Ordering::SeqCst) != 0 {
             return true;
         }
         // versão fora da tabela: não mexe (build-63, issues #529 #545 #520 #562 #564 #524). A busca automática pela
@@ -840,4 +1088,106 @@ pub fn ponteiro_na_barra(i: &mut Info) -> bool {
     let r = bar_rect(i);
     let bh = if i.bar_h > 0 { i.bar_h } else { r.bottom - r.top };
     c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.top + bh.max(1)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::{atualizar_coluna, cor_coluna, largura_coluna, pe_da_barra, RECT};
+
+    #[test]
+    fn coluna_nao_usa_cor_das_ferramentas_nem_do_painel() {
+        for sc in [1.0, 1.25, 1.5, 2.0] {
+            for (x0, y0) in [(0, 0), (12, 16)] {
+                for lateral in [0x1f1f1f, 0xeff4fa] {
+                    for vizinha in [0x3c3c3c, 0x1f1f1f, 0xffffff] {
+                        let at = |x, y| {
+                            let (dx, dy) = ((x - x0) as f32 / sc, (y - y0) as f32 / sc);
+                            if dx >= 56.0 { vizinha } else if dy <= 48.0 || dx >= 12.0 { 0x0077cc } else { lateral }
+                        };
+                        assert_eq!(cor_coluna(&at, x0, y0, 800, y0 + (56.0 * sc) as i32, sc), Some(lateral));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coluna_sem_amostra_preserva_cor_anterior() {
+        assert_eq!(cor_coluna(&|_, _| panic!(), 0, 0, 800, 100, 2.0), None);
+        assert_eq!(cor_coluna(&|_, _| 0, 0, 0, 800, 128, 2.0), None);
+        assert_eq!(cor_coluna(&|x, y| ((x + y) * 32) as u32, 0, 0, 800, 128, 2.0), None);
+    }
+
+    #[test]
+    fn chrome_coluna_recolhida_nao_cobre_voltar() {
+        let f = RECT { left: 0, top: 60, right: 2880, bottom: 1617 };
+        let r = RECT { left: 112, top: 158, right: 2880, bottom: 1704 };
+        assert_eq!(largura_coluna(f, r, 2.0), Some(56));
+        for sc in [1.0, 1.25, 1.5, 2.0] {
+            let frame = RECT { left: -1920, top: -40, right: 0, bottom: 1040 };
+            let teste = |dx: f32, dy: f32| largura_coluna(frame, RECT {
+                left: frame.left + (dx * sc) as i32, top: frame.top + (dy * sc) as i32, ..frame
+            }, sc);
+            assert_eq!(teste(56.0, 49.0), Some(56));
+            assert_eq!(teste(220.0, 49.0), Some(0));
+            assert_eq!(teste(0.0, 84.0), Some(0));
+            assert_eq!(teste(56.0, 84.0), Some(0));
+            assert_eq!(teste(0.0, 45.0), Some(0));
+        }
+        assert_eq!(largura_coluna(f, RECT::default(), 2.0), None);
+    }
+
+    #[test]
+    fn chrome_botoes_e_cliques_cabem_a_esquerda() {
+        use super::{botao_em, entrada_faixas, light_x, lights_layout, lights_right, patch_left, scale, Info, HWND};
+        let mut i = Info::new(HWND::default());
+        i.custom = true;
+        i.cromo = true;
+        i.filho = true;
+        i.patch_r = 138.0;
+        i.chunk_w = 120;
+        let ov = RECT { left: 0, top: 60, right: 2880, bottom: 156 };
+        for w in 36..78 {
+            i.coluna_pt = w;
+            assert!(!lights_right(&i));
+            let (left, right) = entrada_faixas(&i, &ov);
+            assert!(left > 0 && left <= (f32::from(w) * scale(i.owner)).ceil() as i32);
+            assert_eq!(right, 0);
+            let (_, passo, raio) = lights_layout(&i);
+            for k in 0..3 {
+                let x = light_x(&i, k, 1440.0);
+                assert!(x >= raio && x + raio <= patch_left(&i));
+                assert_eq!(botao_em(&i, x, 24.0, 1440.0, 48.0), k as i32);
+                if k > 0 {
+                    assert_eq!(botao_em(&i, x - (passo / 2.0).min(9.0) + 0.1, 24.0, 1440.0, 48.0), k as i32);
+                }
+            }
+            assert_eq!(botao_em(&i, f32::from(w), 24.0, 1440.0, 48.0), -1);
+        }
+        i.coluna_pt = 56;
+        assert_eq!(lights_layout(&i), (10.0, 18.0, 6.0));
+        assert_eq!(patch_left(&i) * 2.0, 112.0);
+    }
+
+    #[test]
+    fn chrome_troca_de_aba_nao_alarga_a_faixa() {
+        assert_eq!(atualizar_coluna(0, false, Some(56)), (56, false));
+        assert_eq!(atualizar_coluna(56, false, None), (56, false));
+        assert_eq!(atualizar_coluna(56, false, Some(0)), (56, true));
+        assert_eq!(atualizar_coluna(56, true, Some(56)), (56, false));
+        assert_eq!(atualizar_coluna(56, true, Some(0)), (0, false));
+    }
+
+    #[test]
+    fn pe_da_barra_do_discord() {
+        // barra até a linha `fim`, depois o conteúdo em toda a largura menos os 60 px da esquerda; um ícone na barra
+        let mede = |fim: i32, cor: u32, icone: i32| {
+            let at = move |x: i32, y: i32| if (y >= fim && x >= 60) || (y < icone && x < 30) { cor } else { 0x121214 };
+            pe_da_barra(&at, 0x121214, 0, 1400, 0, 54, 1.0)
+        };
+        assert_eq!(mede(26, 0x222225, 18), Some(26));
+        assert_eq!(mede(26, 0x1a1a1e, 18), Some(26)); // sem a borda, só o fundo do conteúdo
+        assert_eq!(mede(43, 0x222225, 18), None); // barra alta: fica a medida de sempre
+        assert_eq!(mede(26, 0x222225, 40), None); // um desenho atravessa a borda
+    }
 }

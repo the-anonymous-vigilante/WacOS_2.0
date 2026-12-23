@@ -6,7 +6,7 @@
 use comum::ctxmenu::Item;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
-use comum::windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use comum::windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetCapture};
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use comum::windows::Win32::System::Threading::*;
@@ -72,29 +72,9 @@ fn name_rect() -> RectF {
     rf(s().lay.sidebar_w + 98.0, y - 13.0, s().lay.sidebar_w + 330.0, y + 13.0)
 }
 unsafe fn button(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, pal: &Palette, r: RectF, label: &str, primary: bool) {
-    let dark = s().dark;
-    let bb = br(b);
-    if s().tahoe {
-        // Tahoe: cápsula; o principal é a cor de destaque com um brilho no alto, o outro é vidro
-        let rad = (r.bottom - r.top) / 2.0;
-        if primary {
-            fill_rr(rt, b, rf(r.left, r.top + 1.0, r.right, r.bottom + 1.2), rad, col(0.0, 0.0, 0.0, if dark { 0.25 } else { 0.10 }));
-            fill_rr(rt, b, r, rad, pal.accent);
-            if let Some(g) = gradient(rt, &[(0.0, col(1.0, 1.0, 1.0, 0.22)), (1.0, col(1.0, 1.0, 1.0, 0.0))], pt(0.0, r.top), pt(0.0, (r.top + r.bottom) / 2.0)) {
-                rt.FillRoundedRectangle(&rr(r, rad, rad), &g);
-            }
-            stroke_rr(rt, b, inflate(r, -0.5), rad - 0.5, col(1.0, 1.0, 1.0, 0.28), 0.7);
-        } else {
-            capsule(rt, b, r, dark);
-            if dark {
-                fill_rr(rt, b, r, rad, col(1.0, 1.0, 1.0, 0.07));
-            }
-        }
-    } else {
-        fill_rr(rt, b, r, 6.0, if primary { pal.accent } else if dark { col(1.0, 1.0, 1.0, 0.14) } else { col(0.0, 0.0, 0.0, 0.07) });
-    }
-    b.SetColor(&if primary { col(1.0, 1.0, 1.0, 1.0) } else { pal.text });
-    text(rt, label, &s().f.ql_button.clone(), r, &bb);
+    use comum::kit::{Botao, Papel};
+    let f = s().f.ql_button.clone();
+    Botao::novo(r, label, if primary { Papel::Principal } else { Papel::Normal }).em(rt, b).formato(&f).destaque(pal.accent).tema(s().dark, s().tahoe).desenhar();
 }
 pub unsafe fn draw_picker(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush) {
     let bb = br(b);
@@ -394,6 +374,16 @@ pub fn picker_accept(clicked: i32) {
     }
     finish(&out);
 }
+/// duplo clique no campo de nome do Salvar: seleciona a palavra (não fecha o diálogo)
+pub fn picker_name_dblclick(p: Ponto) -> bool {
+    if !s().pick.on || s().pick.mode != 1 || !s().pick_name_focus || !inr(&name_rect(), p) {
+        return false;
+    }
+    let tf = s().f.search.clone();
+    s().pick_name.select_word(app2d::dw(), &tf, p);
+    crate::invalidate();
+    true
+}
 pub fn picker_click(p: Ponto) -> bool {
     if !s().pick.on {
         return false;
@@ -417,6 +407,7 @@ pub fn picker_click(p: Ponto) -> bool {
         crate::set_timer(crate::T_CARET, 530);
         let tf = s().f.search.clone();
         s().pick_name.click(app2d::dw(), &tf, p, false);
+        unsafe { SetCapture(s().hwnd) }; // arrastar para selecionar texto no nome
         crate::invalidate();
     } else if !s().pick.types.is_empty() && s().pick.mode != 2 && inr(&type_rect(), p) {
         let items: Vec<Item> = s().pick.types.iter().enumerate().map(|(i, (a, b))| Item::new(format!("{a}  ({b})"), i as i32 + 1).checked(i as i32 == s().pick.type_)).collect();
