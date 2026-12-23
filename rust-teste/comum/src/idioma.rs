@@ -26,7 +26,8 @@ pub const PL: usize = 10;
 pub const TR: usize = 11;
 pub const VI: usize = 12; // vietnamita (tiếng Việt), PR #277
 pub const AR: usize = 13; // árabe (العربية): texto da direita para a esquerda (cjk::format, rtl())
-pub const COUNT: usize = 14;
+pub const ZH_TW: usize = 14;
+pub const COUNT: usize = 15;
 
 pub struct Info {
     pub code: &'static str,
@@ -49,17 +50,21 @@ pub const INFO: [Info; COUNT] = [
     Info { code: "vi", locale: "vi-VN", native: "Tiếng Việt" },
     // ar-EG: calendário gregoriano (o ar-SA do Windows usa o Hijri) e algarismos latinos, como o macOS em árabe
     Info { code: "ar", locale: "ar-EG", native: "العربية" },
+    Info { code: "zh-TW", locale: "zh-TW", native: "繁體中文（台灣）" },
 ];
-pub const MENU_ORDER: [usize; COUNT] = [EN, PT, ES, FR, DE, IT, PL, RU, TR, VI, AR, JA, KO, ZH];
+pub const MENU_ORDER: [usize; COUNT] = [EN, PT, ES, FR, DE, IT, PL, RU, TR, VI, AR, JA, KO, ZH, ZH_TW];
 
 static LANG: Global<Option<usize>> = Global::new(None);
 static DICTS: Global<[Option<HashMap<&'static str, &'static str>>; COUNT]> =
-    Global::new([None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
+    Global::new([None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
 
 pub fn from_code(c: &str) -> usize {
     let c = c.to_lowercase();
     if c.len() < 2 {
         return EN;
+    }
+    if c.starts_with("zh-tw") || c.starts_with("zh-hant") {
+        return ZH_TW;
     }
     INFO.iter().position(|i| c.starts_with(i.code)).unwrap_or(EN)
 }
@@ -112,6 +117,7 @@ fn tabela(l: usize) -> Option<&'static [(&'static str, &'static str)]> {
         TR => gen::T_TR,
         VI => gen::T_VI,
         AR => gen::T_AR,
+        ZH_TW => gen::T_ZH_TW,
         _ => return None,
     })
 }
@@ -195,6 +201,8 @@ const PADROES: [[&str; 5]; COUNT] = [
     ["dddd, d 'tháng' M", "ddd d 'thg' M", "d 'tháng' M, yyyy", "'tháng' M 'năm' yyyy", "d 'thg' M, yyyy"],
     // ar: "الجمعة، 20 نوفمبر", "الجمعة 20 نوفمبر", "20 نوفمبر 2026"
     ["dddd، d MMMM", "ddd d MMM", "d MMMM yyyy", "MMMM yyyy", "d MMM yyyy"],
+    // Taiwan Traditional Chinese uses the same year-month-day order as Simplified Chinese.
+    ["M'月'd'日' dddd", "M'月'd'日' ddd", "yyyy'年'M'月'd'日'", "yyyy'年'M'月'", "yyyy'年'M'月'd'日'"],
 ];
 
 pub fn date_pattern(kind: usize) -> &'static str {
@@ -241,7 +249,7 @@ pub fn locale_info(tipo: u32) -> String {
 pub fn month_name(m: i32, abrev: bool) -> String {
     let m = ((m - 1) % 12 + 12) % 12;
     let c = current();
-    if c == ZH || c == JA {
+    if c == ZH || c == ZH_TW || c == JA {
         return format!("{}月", m + 1);
     }
     if c == KO {
@@ -268,7 +276,7 @@ pub fn day_name(d: i32, forma: i32) -> String {
 }
 
 pub fn decimal_comma() -> bool {
-    !matches!(current(), EN | JA | ZH | KO | AR)
+    !matches!(current(), EN | JA | ZH | ZH_TW | KO | AR)
 }
 
 pub fn compass(k: usize) -> &'static str {
@@ -287,6 +295,7 @@ pub fn compass(k: usize) -> &'static str {
         ["K", "D", "G", "B"],
         ["B", "Đ", "N", "T"],
         ["ش", "ق", "ج", "غ"],
+        ["北", "東", "南", "西"],
     ];
     C[current()][k & 3]
 }
@@ -304,5 +313,11 @@ mod testes {
         assert_ne!(tr("Cancelar"), "Cancelar");
         set(PT);
         assert_eq!(tr("Cancelar"), "Cancelar");
+        assert_eq!(from_code("zh-TW"), ZH_TW);
+        assert_eq!(from_code("zh-Hant"), ZH_TW);
+        set(ZH_TW);
+        assert_eq!(tr("Dock"), "Dock");
+        assert_eq!(tr("Aplicar"), "套用");
+        assert_eq!(tr("Aplicativo"), "應用程式");
     }
 }

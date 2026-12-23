@@ -40,7 +40,7 @@ use comum::*;
 static LOGO: &[u8] = include_bytes!("../../../../docs/logo-256.png");
 
 // ============================================================ textos (português ou inglês, pelo idioma do Windows)
-// 05/12/2026: os 13 idiomas do WacOS. pt e en vêm daqui; os outros dos comum/idioma/instalador_<l>.inc (chave
+// 05/12/2026: os 15 idiomas do WacOS. pt e en vêm daqui; os outros dos comum/idioma/instalador_<l>.inc (chave
 // "pt|en", pelo tr_pick); sem tradução, inglês. O idioma é escolhido na primeira tela (Page::Lang).
 static PT: AtomicBool = AtomicBool::new(false);
 fn t(pt: &str, en: &str) -> String {
