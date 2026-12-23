@@ -1,10 +1,10 @@
 // Gera, a partir dos MESMOS arquivos do C++ (só leitura de src\comum):
-//  - idioma_gen.rs: os 11 dicionários pt -> idioma (idioma_<código>.inc, pares { L"pt", L"tr" })
+//  - idioma_gen.rs: os dicionários pt -> idioma (idioma_<código>.inc, pares { L"pt", L"tr" })
 //  - mac27_2x.bin / mac27_1x.bin: os botões da janela do macOS 27 (semaforo_mac27.inc, BGRA pré-multiplicado)
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const LINGUAS: [&str; 13] = ["en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar"];
+const LINGUAS: [&str; 14] = ["en", "es", "fr", "de", "it", "ja", "zh", "ko", "ru", "pl", "tr", "vi", "ar", "zh_tw"];
 
 /// Lê um literal L"..." do C a partir de `i` (aponta para o L). Devolve (texto, posição depois das aspas).
 fn literal(b: &[char], mut i: usize) -> (String, usize) {
@@ -102,7 +102,7 @@ fn main() {
     for l in LINGUAS {
         let p = raiz.join(format!("idioma_{l}.inc"));
         println!("cargo:rerun-if-changed={}", p.display());
-        // idioma novo só no Rust (o árabe): sem o dicionário do C++, vale só o complemento de rust-teste/comum/idioma
+        // idiomas com dicionário adicional só no Rust: sem um dicionário correspondente em src/comum, vale o complemento
         let t = std::fs::read_to_string(&p).unwrap_or_default();
         let t = t.trim_start_matches('\u{feff}');
         let mut v = pares(t);
